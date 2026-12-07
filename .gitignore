@@ -1,0 +1,19 @@
+# C++ / CMake
+build/
+.cache/
+compile_commands.json
+*.o
+*.a
+*.so
+
+# Android / Gradle
+.gradle/
+android/local.properties
+android/**/build/
+*.apk
+*.aab
+
+# IDE / misc
+.idea/
+.vscode/
+*.log
