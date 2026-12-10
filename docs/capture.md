@@ -98,9 +98,23 @@ updates; `-r N` converts the output to a constant frame rate.
 - Decision: stop investigating wf-recorder's stalls. It is a reference tool, not the final
   pipeline; frame timing will be re-measured in our own capture/encode code.
 
+## Capture from our own C++ (`linux/src/snap.cpp`, ext-image-copy-capture-v1)
+`raycast-snap [output] [out.ppm]` creates a capture session for one output, captures into a
+`wl_shm` buffer, saves a PPM, then times a second frame.
+- Session on HEADLESS-4: buffer 1920x1080; shm formats ARGB8888, XRGB8888.
+- DMA-BUF: device advertised; formats AR24 and XR24 (DRM fourcc), 6 modifiers each.
+  Which GPU the device belongs to is not yet checked.
+- Frame 1: ready after about 22 ms, damage 0,0 1920x1080, transform 0.
+- Frame 2, idle output: ready after 2745.6 ms (the compositor waits for the screen to change;
+  what ended the wait is unknown; single run).
+- Frame 2, moving test window on the output: ready after 12.1 ms.
+- Idle output pixels were not black (corner 11,30,36; center 232,217,242), probably a wallpaper.
+- XRGB8888 is read as bytes B,G,R,X (wl_shm little-endian definition).
+
 ## To verify next
+- Which GPU the advertised DMA-BUF device is (renderD128 NVIDIA vs renderD129 Intel)
+- Distribution of frame-2 latency on an idle output over many runs
+- That saved PNG colors are correct (R/B not swapped)
 - Intel hardware encode against `/dev/dri/renderD129`
-- Which capture protocol to use from C++ (wlr-screencopy vs ext-image-copy-capture) and
-  what build dependencies it needs
 - Whether zero-copy import into NVENC is worth the complexity versus an accepted CPU copy
 - Frame timing and startup behavior in our own pipeline (Phase 5 instrumentation)

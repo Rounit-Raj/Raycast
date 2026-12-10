@@ -1,0 +1,370 @@
+// raycast-snap: capture frames of one Wayland output via ext-image-copy-capture-v1 into a
+// shared-memory buffer, report the buffer formats offered, save the first frame as PPM.
+// Usage: raycast-snap [output-name] [out.ppm]   (default: first HEADLESS-* output)
+#include <poll.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <wayland-client.h>
+#include "ext-image-capture-source-v1-client-protocol.h"
+#include "ext-image-copy-capture-v1-client-protocol.h"
+
+using Clock = std::chrono::steady_clock;
+
+struct OutputInfo {
+    wl_output* output = nullptr;
+    std::string name;
+};
+
+struct Globals {
+    wl_shm* shm = nullptr;
+    ext_image_copy_capture_manager_v1* copy_mgr = nullptr;
+    ext_output_image_capture_source_manager_v1* source_mgr = nullptr;
+    std::vector<std::unique_ptr<OutputInfo>> outputs;
+};
+
+struct DmabufFmt {
+    uint32_t format;
+    size_t modifiers;
+};
+
+struct SessionState {
+    uint32_t width = 0, height = 0;
+    std::vector<uint32_t> shm_formats;
+    std::vector<DmabufFmt> dmabuf_formats;
+    bool has_dmabuf_device = false;
+    bool done = false;
+    bool stopped = false;
+};
+
+struct FrameState {
+    bool ready = false, failed = false;
+    uint32_t fail_reason = 0;
+    uint32_t transform = 0;
+    bool has_damage = false;
+    int32_t dx = 0, dy = 0, dw = 0, dh = 0;
+    bool has_time = false;
+    uint64_t sec = 0;
+    uint32_t nsec = 0;
+};
+
+// ---- wl_output (only the name matters here) ----
+static void out_geometry(void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t,
+                         const char*, const char*, int32_t) {}
+static void out_mode(void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {}
+static void out_done(void*, wl_output*) {}
+static void out_scale(void*, wl_output*, int32_t) {}
+static void out_name(void* d, wl_output*, const char* name) {
+    static_cast<OutputInfo*>(d)->name = name;
+}
+static void out_description(void*, wl_output*, const char*) {}
+static const wl_output_listener kOutputListener = {
+    .geometry = out_geometry, .mode = out_mode, .done = out_done,
+    .scale = out_scale, .name = out_name, .description = out_description};
+
+// ---- registry ----
+static void on_global(void* data, wl_registry* reg, uint32_t name, const char* iface,
+                      uint32_t version) {
+    auto* g = static_cast<Globals*>(data);
+    if (!std::strcmp(iface, wl_shm_interface.name)) {
+        g->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+    } else if (!std::strcmp(iface, ext_image_copy_capture_manager_v1_interface.name)) {
+        g->copy_mgr = static_cast<ext_image_copy_capture_manager_v1*>(
+            wl_registry_bind(reg, name, &ext_image_copy_capture_manager_v1_interface, 1));
+    } else if (!std::strcmp(iface, ext_output_image_capture_source_manager_v1_interface.name)) {
+        g->source_mgr = static_cast<ext_output_image_capture_source_manager_v1*>(
+            wl_registry_bind(reg, name, &ext_output_image_capture_source_manager_v1_interface, 1));
+    } else if (!std::strcmp(iface, wl_output_interface.name)) {
+        auto o = std::make_unique<OutputInfo>();
+        o->output = static_cast<wl_output*>(
+            wl_registry_bind(reg, name, &wl_output_interface, std::min<uint32_t>(version, 4)));
+        wl_output_add_listener(o->output, &kOutputListener, o.get());
+        g->outputs.push_back(std::move(o));
+    }
+}
+static void on_global_remove(void*, wl_registry*, uint32_t) {}
+static const wl_registry_listener kRegistryListener = {on_global, on_global_remove};
+
+// ---- capture session ----
+static void s_buffer_size(void* d, ext_image_copy_capture_session_v1*, uint32_t w, uint32_t h) {
+    auto* s = static_cast<SessionState*>(d);
+    s->width = w;
+    s->height = h;
+}
+static void s_shm_format(void* d, ext_image_copy_capture_session_v1*, uint32_t f) {
+    static_cast<SessionState*>(d)->shm_formats.push_back(f);
+}
+static void s_dmabuf_device(void* d, ext_image_copy_capture_session_v1*, wl_array*) {
+    static_cast<SessionState*>(d)->has_dmabuf_device = true;
+}
+static void s_dmabuf_format(void* d, ext_image_copy_capture_session_v1*, uint32_t f,
+                            wl_array* mods) {
+    static_cast<SessionState*>(d)->dmabuf_formats.push_back({f, mods->size / sizeof(uint64_t)});
+}
+static void s_done(void* d, ext_image_copy_capture_session_v1*) {
+    static_cast<SessionState*>(d)->done = true;
+}
+static void s_stopped(void* d, ext_image_copy_capture_session_v1*) {
+    static_cast<SessionState*>(d)->stopped = true;
+}
+static const ext_image_copy_capture_session_v1_listener kSessionListener = {
+    .buffer_size = s_buffer_size, .shm_format = s_shm_format, .dmabuf_device = s_dmabuf_device,
+    .dmabuf_format = s_dmabuf_format, .done = s_done, .stopped = s_stopped};
+
+// ---- capture frame ----
+static void f_transform(void* d, ext_image_copy_capture_frame_v1*, uint32_t t) {
+    static_cast<FrameState*>(d)->transform = t;
+}
+static void f_damage(void* d, ext_image_copy_capture_frame_v1*, int32_t x, int32_t y, int32_t w,
+                     int32_t h) {
+    auto* f = static_cast<FrameState*>(d);
+    if (!f->has_damage) {
+        f->has_damage = true;
+        f->dx = x;
+        f->dy = y;
+        f->dw = w;
+        f->dh = h;
+    }
+}
+static void f_presentation_time(void* d, ext_image_copy_capture_frame_v1*, uint32_t hi,
+                                uint32_t lo, uint32_t nsec) {
+    auto* f = static_cast<FrameState*>(d);
+    f->has_time = true;
+    f->sec = (static_cast<uint64_t>(hi) << 32) | lo;
+    f->nsec = nsec;
+}
+static void f_ready(void* d, ext_image_copy_capture_frame_v1*) {
+    static_cast<FrameState*>(d)->ready = true;
+}
+static void f_failed(void* d, ext_image_copy_capture_frame_v1*, uint32_t reason) {
+    auto* f = static_cast<FrameState*>(d);
+    f->failed = true;
+    f->fail_reason = reason;
+}
+static const ext_image_copy_capture_frame_v1_listener kFrameListener = {
+    .transform = f_transform, .damage = f_damage, .presentation_time = f_presentation_time,
+    .ready = f_ready, .failed = f_failed};
+
+// Dispatch events until done() is true or the timeout passes.
+template <class Pred>
+static bool wait_for(wl_display* d, Pred done, int timeout_ms) {
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!done()) {
+        while (wl_display_prepare_read(d) != 0) wl_display_dispatch_pending(d);
+        if (wl_display_flush(d) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(d);
+            return false;
+        }
+        int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             deadline - Clock::now()).count());
+        if (remaining <= 0) {
+            wl_display_cancel_read(d);
+            return done();
+        }
+        pollfd pfd{wl_display_get_fd(d), POLLIN, 0};
+        int r = poll(&pfd, 1, remaining);
+        if (r > 0) {
+            if (wl_display_read_events(d) < 0) return false;
+        } else {
+            wl_display_cancel_read(d);
+        }
+        wl_display_dispatch_pending(d);
+    }
+    return true;
+}
+
+static std::string format_name(uint32_t f) {
+    if (f == WL_SHM_FORMAT_ARGB8888) return "ARGB8888";
+    if (f == WL_SHM_FORMAT_XRGB8888) return "XRGB8888";
+    char s[5] = {static_cast<char>(f), static_cast<char>(f >> 8), static_cast<char>(f >> 16),
+                 static_cast<char>(f >> 24), 0};
+    return s;
+}
+
+int main(int argc, char** argv) {
+    std::string want = argc > 1 ? argv[1] : "";
+    const char* out_path = argc > 2 ? argv[2] : "/tmp/raycast-snap.ppm";
+
+    wl_display* display = wl_display_connect(nullptr);
+    if (!display) {
+        std::fprintf(stderr, "cannot connect to the wayland display\n");
+        return 1;
+    }
+    Globals g;
+    wl_registry* registry = wl_display_get_registry(display);
+    wl_registry_add_listener(registry, &kRegistryListener, &g);
+    wl_display_roundtrip(display);
+    wl_display_roundtrip(display);
+
+    if (!g.shm || !g.copy_mgr || !g.source_mgr) {
+        std::fprintf(stderr, "missing globals: wl_shm=%d copy_mgr=%d source_mgr=%d\n", !!g.shm,
+                     !!g.copy_mgr, !!g.source_mgr);
+        return 1;
+    }
+
+    OutputInfo* target = nullptr;
+    for (auto& o : g.outputs) {
+        bool match = want.empty() ? o->name.rfind("HEADLESS-", 0) == 0 : o->name == want;
+        if (match) {
+            target = o.get();
+            break;
+        }
+    }
+    if (!target) {
+        std::fprintf(stderr, "output not found (wanted '%s'); available:", want.c_str());
+        for (auto& o : g.outputs) std::fprintf(stderr, " %s", o->name.c_str());
+        std::fprintf(stderr, "\n");
+        return 1;
+    }
+    std::printf("output: %s\n", target->name.c_str());
+
+    ext_image_capture_source_v1* source =
+        ext_output_image_capture_source_manager_v1_create_source(g.source_mgr, target->output);
+    ext_image_copy_capture_session_v1* session =
+        ext_image_copy_capture_manager_v1_create_session(g.copy_mgr, source, 0);
+    SessionState ss;
+    ext_image_copy_capture_session_v1_add_listener(session, &kSessionListener, &ss);
+
+    if (!wait_for(display, [&] { return ss.done || ss.stopped; }, 3000) || ss.stopped) {
+        std::fprintf(stderr, "session did not become ready (stopped=%d, wl error=%d)\n",
+                     ss.stopped, wl_display_get_error(display));
+        return 1;
+    }
+
+    std::printf("session buffer size: %ux%u\n", ss.width, ss.height);
+    std::printf("shm formats offered:");
+    for (uint32_t f : ss.shm_formats) std::printf(" %s", format_name(f).c_str());
+    std::printf("\n");
+    std::printf("dmabuf device advertised: %s\n", ss.has_dmabuf_device ? "yes" : "no");
+    std::printf("dmabuf formats offered: %zu\n", ss.dmabuf_formats.size());
+    for (size_t i = 0; i < ss.dmabuf_formats.size() && i < 12; ++i)
+        std::printf("  %s (%zu modifiers)\n", format_name(ss.dmabuf_formats[i].format).c_str(),
+                    ss.dmabuf_formats[i].modifiers);
+
+    // Pick a 32-bit shm format we know how to convert.
+    const uint32_t preferred[] = {WL_SHM_FORMAT_XRGB8888, WL_SHM_FORMAT_ARGB8888,
+                                  WL_SHM_FORMAT_XBGR8888, WL_SHM_FORMAT_ABGR8888};
+    uint32_t chosen = 0;
+    bool have_format = false;
+    for (uint32_t p : preferred) {
+        if (std::find(ss.shm_formats.begin(), ss.shm_formats.end(), p) != ss.shm_formats.end()) {
+            chosen = p;
+            have_format = true;
+            break;
+        }
+    }
+    if (!have_format) {
+        std::fprintf(stderr, "no supported shm format offered\n");
+        return 1;
+    }
+    bool bgr_order = chosen == WL_SHM_FORMAT_XRGB8888 || chosen == WL_SHM_FORMAT_ARGB8888;
+    std::printf("using shm format: %s\n", format_name(chosen).c_str());
+
+    const uint32_t w = ss.width, h = ss.height, stride = w * 4;
+    const size_t size = static_cast<size_t>(stride) * h;
+    int fd = memfd_create("raycast-snap", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) < 0) {
+        std::perror("memfd");
+        return 1;
+    }
+    void* map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        std::perror("mmap");
+        return 1;
+    }
+    wl_shm_pool* pool = wl_shm_create_pool(g.shm, fd, static_cast<int32_t>(size));
+    wl_buffer* buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, chosen);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+
+    auto capture_one = [&](int timeout_ms, FrameState& fs, double& ms) -> bool {
+        fs = FrameState{};
+        auto* frame = ext_image_copy_capture_session_v1_create_frame(session);
+        ext_image_copy_capture_frame_v1_add_listener(frame, &kFrameListener, &fs);
+        ext_image_copy_capture_frame_v1_attach_buffer(frame, buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(frame, 0, 0, w, h);
+        auto t0 = Clock::now();
+        ext_image_copy_capture_frame_v1_capture(frame);
+        wait_for(display, [&] { return fs.ready || fs.failed || ss.stopped; }, timeout_ms);
+        ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ext_image_copy_capture_frame_v1_destroy(frame);
+        return fs.ready;
+    };
+
+    FrameState f1;
+    double ms1 = 0;
+    if (!capture_one(3000, f1, ms1)) {
+        std::fprintf(stderr, "frame 1: %s after %.1f ms (fail reason %u, wl error %d)\n",
+                     f1.failed ? "failed" : "no result", ms1, f1.fail_reason,
+                     wl_display_get_error(display));
+        return 1;
+    }
+    std::printf("frame 1: ready after %.1f ms, transform=%u", ms1, f1.transform);
+    if (f1.has_damage) std::printf(", damage=%d,%d %dx%d", f1.dx, f1.dy, f1.dw, f1.dh);
+    if (f1.has_time) std::printf(", presentation=%llu.%09u s",
+                                 static_cast<unsigned long long>(f1.sec), f1.nsec);
+    std::printf("\n");
+
+    // Convert to RGB, gather simple statistics, save as PPM.
+    const uint8_t* px = static_cast<const uint8_t*>(map);
+    std::vector<uint8_t> rgb(static_cast<size_t>(w) * h * 3);
+    size_t nonblack = 0;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* p = px + static_cast<size_t>(y) * stride + static_cast<size_t>(x) * 4;
+            uint8_t r = bgr_order ? p[2] : p[0], gg = p[1], b = bgr_order ? p[0] : p[2];
+            uint8_t* o = &rgb[(static_cast<size_t>(y) * w + x) * 3];
+            o[0] = r;
+            o[1] = gg;
+            o[2] = b;
+            if (r || gg || b) ++nonblack;
+        }
+    }
+    auto at = [&](uint32_t x, uint32_t y) {
+        const uint8_t* o = &rgb[(static_cast<size_t>(y) * w + x) * 3];
+        std::printf("  (%4u,%4u) = %3u,%3u,%3u\n", x, y, o[0], o[1], o[2]);
+    };
+    std::printf("non-black pixels: %.1f%%\n", 100.0 * nonblack / (static_cast<double>(w) * h));
+    at(0, 0);
+    at(w - 1, 0);
+    at(w / 2, h / 2);
+    at(0, h - 1);
+    at(w - 1, h - 1);
+
+    if (FILE* fp = std::fopen(out_path, "wb")) {
+        std::fprintf(fp, "P6\n%u %u\n255\n", w, h);
+        std::fwrite(rgb.data(), 1, rgb.size(), fp);
+        std::fclose(fp);
+        std::printf("saved %s\n", out_path);
+    } else {
+        std::perror("fopen");
+    }
+
+    FrameState f2;
+    double ms2 = 0;
+    bool ok2 = capture_one(3000, f2, ms2);
+    if (ok2)
+        std::printf("frame 2: ready after %.1f ms\n", ms2);
+    else
+        std::printf("frame 2: %s after %.1f ms\n", f2.failed ? "failed" : "no frame (timeout)", ms2);
+
+    munmap(map, size);
+    wl_buffer_destroy(buffer);
+    ext_image_copy_capture_session_v1_destroy(session);
+    ext_image_capture_source_v1_destroy(source);
+    ext_image_copy_capture_manager_v1_destroy(g.copy_mgr);
+    ext_output_image_capture_source_manager_v1_destroy(g.source_mgr);
+    wl_display_disconnect(display);
+    return 0;
+}

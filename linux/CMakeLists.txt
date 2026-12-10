@@ -16,8 +16,8 @@ if(NOT WAYLAND_PROTOCOLS_DIR)
 endif()
 message(STATUS "wayland-protocols dir: ${WAYLAND_PROTOCOLS_DIR}")
 
-# ext-image-copy-capture refers to interfaces from ext-image-capture-source, which in turn
-# refers to ext-foreign-toplevel-list, so all three are generated and linked.
+# ext-image-copy-capture refers to ext-image-capture-source, which refers to
+# ext-foreign-toplevel-list, so all three are generated.
 set(PROTOCOL_XMLS
   staging/ext-foreign-toplevel-list/ext-foreign-toplevel-list-v1.xml
   staging/ext-image-capture-source/ext-image-capture-source-v1.xml
@@ -45,7 +45,14 @@ foreach(rel IN LISTS PROTOCOL_XMLS)
     ${PROTO_OUT}/${base}-protocol.c)
 endforeach()
 
-add_executable(raycast-probe src/probe.cpp ${PROTO_FILES})
-target_include_directories(raycast-probe PRIVATE ${PROTO_OUT})
+add_library(wlproto STATIC ${PROTO_FILES})
+target_include_directories(wlproto PUBLIC ${PROTO_OUT})
+target_link_libraries(wlproto PUBLIC PkgConfig::WAYLAND_CLIENT)
+
+add_executable(raycast-probe src/probe.cpp)
 target_compile_options(raycast-probe PRIVATE -Wall -Wextra)
-target_link_libraries(raycast-probe PRIVATE PkgConfig::WAYLAND_CLIENT PkgConfig::FFMPEG)
+target_link_libraries(raycast-probe PRIVATE wlproto PkgConfig::FFMPEG)
+
+add_executable(raycast-snap src/snap.cpp)
+target_compile_options(raycast-snap PRIVATE -Wall -Wextra)
+target_link_libraries(raycast-snap PRIVATE wlproto)
