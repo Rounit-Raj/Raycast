@@ -55,9 +55,32 @@ wf-recorder -o HEADLESS-N -c h264_nvenc -f out.mp4
 - A 1080p BGRx frame is 8.3 MB, about 498 MB/s at 60 fps, if a full copy per frame is made
   (arithmetic only, not measured).
 
+## Idle-screen capture (no windows on the virtual output, 6 s recordings, h264_nvenc)
+`wf-recorder --help`: by default it requests a new frame only when the screen updates
+(variable frame rate, smaller files); `-D/--no-damage` records continuously even with no
+updates; `-r N` converts the output to a constant frame rate.
+
+| options | frames | duration | max gap |
+|---------|--------|----------|---------|
+| (default) | 3 | 0.15 s | 111 ms |
+| `-r 60` | 312 | 5.18 s | 17 ms |
+| `-D` | 353 | 5.94 s | 90 ms |
+| `-D -r 60` | 357 | 5.93 s | 17 ms |
+
+- `-D` gives continuous capture (about 59 fps) on a static screen.
+- `-r` makes timestamps even but probably by duplicating frames, so a small max gap with
+  `-r` does not show when the capture delivered frames. Use `-D` without `-r` to look at
+  real capture timing.
+- `-r 60` alone covered only 5.18 s of the 6 s recording; reason unknown.
+- A 90 ms gap occurred with `-D` on an idle output (no ffplay), so at least some stalls are
+  not caused by the test source. One run only.
+- CPU/GPU cost of continuous capture on an idle screen: not measured.
+
 ## To verify next
-- What `-D/--no-damage` and `-r` (constant framerate) do for idle screens
-- Source of the 33-67 ms stalls (test source vs capture path)
+- Where gaps fall in `-D` recordings of an idle virtual output, repeated several times, and
+  whether a real monitor (eDP-1, HDMI-A-1) shows the same
+- Why `-r 60` alone covered less than the full recording time
+- CPU/GPU cost of continuous capture (`-D`) on an idle screen
 - Intel hardware encode against `/dev/dri/renderD129`
 - Which capture protocol to use from C++ (wlr-screencopy vs ext-image-copy-capture)
 - Whether zero-copy import into NVENC is worth the complexity versus an accepted CPU copy
