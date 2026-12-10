@@ -41,9 +41,23 @@ wf-recorder -o HEADLESS-N -c h264_nvenc -f out.mp4
   recording and 26% during recording (no measurable difference).
 - CPU measured from /proc/<pid>/stat (utime + stime delta over a known interval).
 
+## Copy path (DMA-BUF vs system memory), wf-recorder + h264_nvenc
+- CPU of wf-recorder, 5 s samples, alternating order: default 29% and 31%,
+  `--no-dmabuf` 30% and 31% of one core. Frame counts similar (532-537 in 9 s).
+- `wf-recorder --help`: `--no-dmabuf` "disable[s] the GPU copy and force a CPU one";
+  the default tries GPU buffers "if using a GPU encoder". The -d / -F help text mentions
+  VAAPI, so the GPU-buffer path may apply to VAAPI only (not confirmed).
+- While recording with h264_nvenc, wf-recorder had only `/dev/nvidia0`, `/dev/nvidiactl`
+  and `/dev/nvidia-uvm` open and no `/dev/dri/*` nodes. This suggests frames arrive in
+  system memory and are uploaded to NVENC (not proven).
+- Hyprland has both `/dev/dri/renderD128` (NVIDIA) and `/dev/dri/renderD129` (Intel) open;
+  which GPU renders the headless output is not determined.
+- A 1080p BGRx frame is 8.3 MB, about 498 MB/s at 60 fps, if a full copy per frame is made
+  (arithmetic only, not measured).
+
 ## To verify next
-- Whether wf-recorder passes frames by DMA-BUF or through system memory
-  (compare CPU with and without `--no-dmabuf`)
+- What `-D/--no-damage` and `-r` (constant framerate) do for idle screens
 - Source of the 33-67 ms stalls (test source vs capture path)
 - Intel hardware encode against `/dev/dri/renderD129`
 - Which capture protocol to use from C++ (wlr-screencopy vs ext-image-copy-capture)
+- Whether zero-copy import into NVENC is worth the complexity versus an accepted CPU copy
