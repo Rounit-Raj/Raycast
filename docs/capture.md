@@ -76,11 +76,31 @@ updates; `-r N` converts the output to a constant frame rate.
   not caused by the test source. One run only.
 - CPU/GPU cost of continuous capture on an idle screen: not measured.
 
+## Repeated idle capture with -D (8 s, h264_nvenc, no -r; virtual output had no windows)
+| run | frames | fps | gaps > 25 ms |
+|-----|--------|-----|--------------|
+| virt1 | 473 | 59.6 | 0.32 s: 68 ms |
+| virt2 | 477 | 60.1 | none |
+| virt3 | 473 | 59.6 | 0.32 s: 71 ms; 5.31 s: 33 ms |
+| virt4 | 477 | 60.1 | none |
+| virt5 | 477 | 60.0 | 1.68 s: 33 ms |
+| eDP-1 | 586 | 73.9 | 0.31 s: 193 ms; 4.17 s: 26 ms |
+| HDMI-A-1 | 593 | 74.6 | 0.03 s: 25 ms, 0.05 s: 26 ms, 0.08 s: 27 ms |
+
+- Virtual output: about 60 fps, 1920x1080, in all five runs.
+- A 67-71 ms gap about 0.31-0.32 s into the recording appeared in 2 of 5 virtual runs,
+  in the earlier 60 fps recording (0.317 s) and on eDP-1 (193 ms). It also occurs on a real
+  monitor, so it is not specific to the headless output. Cause not identified.
+- Other gaps are single 33 ms (2-frame) gaps at varying positions, in 2 of 5 virtual runs.
+- eDP-1 (165 Hz) and HDMI-A-1 (240 Hz) were captured at about 74 fps; cause unknown.
+- eDP-1 at scale 1.5 was captured at 1920x1080 (physical pixels, not 1280x720 logical).
+  Not tested on the virtual output at scale 2.
+- Decision: stop investigating wf-recorder's stalls. It is a reference tool, not the final
+  pipeline; frame timing will be re-measured in our own capture/encode code.
+
 ## To verify next
-- Where gaps fall in `-D` recordings of an idle virtual output, repeated several times, and
-  whether a real monitor (eDP-1, HDMI-A-1) shows the same
-- Why `-r 60` alone covered less than the full recording time
-- CPU/GPU cost of continuous capture (`-D`) on an idle screen
 - Intel hardware encode against `/dev/dri/renderD129`
-- Which capture protocol to use from C++ (wlr-screencopy vs ext-image-copy-capture)
+- Which capture protocol to use from C++ (wlr-screencopy vs ext-image-copy-capture) and
+  what build dependencies it needs
 - Whether zero-copy import into NVENC is worth the complexity versus an accepted CPU copy
+- Frame timing and startup behavior in our own pipeline (Phase 5 instrumentation)
