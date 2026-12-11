@@ -1,6 +1,7 @@
 // raycast-snap: capture frames of one Wayland output via ext-image-copy-capture-v1 into a
 // shared-memory buffer, report the buffer formats offered and the DMA-BUF device (mapped to
-// /dev/dri nodes), save the first frame as PPM, then time further frames.
+// /dev/dri nodes), save the first frame as PPM, then time further frames and report the
+// damage region and presentation interval of each.
 // Usage: raycast-snap [output-name] [out.ppm] [repeats]
 //   output-name: default first HEADLESS-* output ("" also means default)
 //   repeats:     number of frames to capture after frame 1 (default 1)
@@ -60,8 +61,9 @@ struct FrameState {
     bool ready = false, failed = false;
     uint32_t fail_reason = 0;
     uint32_t transform = 0;
-    bool has_damage = false;
-    int32_t dx = 0, dy = 0, dw = 0, dh = 0;
+    // Damage: number of damage events and the bounding box of all of them.
+    int damage_events = 0;
+    int32_t bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
     bool has_time = false;
     uint64_t sec = 0;
     uint32_t nsec = 0;
@@ -141,13 +143,18 @@ static void f_transform(void* d, ext_image_copy_capture_frame_v1*, uint32_t t) {
 static void f_damage(void* d, ext_image_copy_capture_frame_v1*, int32_t x, int32_t y, int32_t w,
                      int32_t h) {
     auto* f = static_cast<FrameState*>(d);
-    if (!f->has_damage) {
-        f->has_damage = true;
-        f->dx = x;
-        f->dy = y;
-        f->dw = w;
-        f->dh = h;
+    if (f->damage_events == 0) {
+        f->bx0 = x;
+        f->by0 = y;
+        f->bx1 = x + w;
+        f->by1 = y + h;
+    } else {
+        f->bx0 = std::min(f->bx0, x);
+        f->by0 = std::min(f->by0, y);
+        f->bx1 = std::max(f->bx1, x + w);
+        f->by1 = std::max(f->by1, y + h);
     }
+    ++f->damage_events;
 }
 static void f_presentation_time(void* d, ext_image_copy_capture_frame_v1*, uint32_t hi,
                                 uint32_t lo, uint32_t nsec) {
@@ -167,6 +174,19 @@ static void f_failed(void* d, ext_image_copy_capture_frame_v1*, uint32_t reason)
 static const ext_image_copy_capture_frame_v1_listener kFrameListener = {
     .transform = f_transform, .damage = f_damage, .presentation_time = f_presentation_time,
     .ready = f_ready, .failed = f_failed};
+
+static double present_seconds(const FrameState& f) {
+    return static_cast<double>(f.sec) + static_cast<double>(f.nsec) * 1e-9;
+}
+
+// "damage=N rect(s) bbox=x,y WxH" (or "no damage events")
+static std::string damage_text(const FrameState& f) {
+    if (f.damage_events == 0) return "no damage events";
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "damage=%d rect(s) bbox=%d,%d %dx%d", f.damage_events, f.bx0,
+                  f.by0, f.bx1 - f.bx0, f.by1 - f.by0);
+    return buf;
+}
 
 // Dispatch events until done() is true or the timeout passes.
 template <class Pred>
@@ -352,8 +372,8 @@ int main(int argc, char** argv) {
                      wl_display_get_error(display));
         return 1;
     }
-    std::printf("frame 1: ready after %.1f ms, transform=%u", ms1, f1.transform);
-    if (f1.has_damage) std::printf(", damage=%d,%d %dx%d", f1.dx, f1.dy, f1.dw, f1.dh);
+    std::printf("frame 1: ready after %.1f ms, transform=%u, %s", ms1, f1.transform,
+                damage_text(f1).c_str());
     if (f1.has_time) std::printf(", presentation=%llu.%09u s",
                                  static_cast<unsigned long long>(f1.sec), f1.nsec);
     std::printf("\n");
@@ -393,8 +413,11 @@ int main(int argc, char** argv) {
         std::perror("fopen");
     }
 
-    // Frames after the first wait for new damage; time each wait.
+    // Frames after the first wait for new damage. Per frame: wait time, damage region,
+    // and the interval between this frame's presentation time and the previous one's.
     std::vector<double> lat;
+    bool prev_has_time = f1.has_time;
+    double prev_present = f1.has_time ? present_seconds(f1) : 0.0;
     for (int i = 0; i < repeats; ++i) {
         FrameState fn;
         double ms = 0;
@@ -404,7 +427,12 @@ int main(int argc, char** argv) {
                         fn.failed ? "failed" : "no frame (timeout)", ms);
             break;
         }
-        std::printf("frame %d: ready after %.1f ms\n", i + 2, ms);
+        std::printf("frame %d: ready after %7.1f ms, %s", i + 2, ms, damage_text(fn).c_str());
+        if (fn.has_time && prev_has_time)
+            std::printf(", present dt=%.1f ms", (present_seconds(fn) - prev_present) * 1000.0);
+        std::printf("\n");
+        prev_has_time = fn.has_time;
+        if (fn.has_time) prev_present = present_seconds(fn);
         lat.push_back(ms);
     }
     if (lat.size() > 1) {
