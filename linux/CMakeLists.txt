@@ -8,6 +8,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(WAYLAND_CLIENT REQUIRED IMPORTED_TARGET wayland-client)
 pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET libavcodec libavutil)
+pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
 
 find_program(WAYLAND_SCANNER wayland-scanner REQUIRED)
 pkg_get_variable(WAYLAND_PROTOCOLS_DIR wayland-protocols pkgdatadir)
@@ -55,4 +56,4 @@ target_link_libraries(raycast-probe PRIVATE wlproto PkgConfig::FFMPEG)
 
 add_executable(raycast-snap src/snap.cpp)
 target_compile_options(raycast-snap PRIVATE -Wall -Wextra)
-target_link_libraries(raycast-snap PRIVATE wlproto)
+target_link_libraries(raycast-snap PRIVATE wlproto PkgConfig::LIBDRM)

@@ -1,9 +1,15 @@
 // raycast-snap: capture frames of one Wayland output via ext-image-copy-capture-v1 into a
-// shared-memory buffer, report the buffer formats offered, save the first frame as PPM.
-// Usage: raycast-snap [output-name] [out.ppm]   (default: first HEADLESS-* output)
+// shared-memory buffer, report the buffer formats offered and the DMA-BUF device (mapped to
+// /dev/dri nodes), save the first frame as PPM, then time further frames.
+// Usage: raycast-snap [output-name] [out.ppm] [repeats]
+//   output-name: default first HEADLESS-* output ("" also means default)
+//   repeats:     number of frames to capture after frame 1 (default 1)
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/sysmacros.h>
+#include <sys/types.h>
 #include <unistd.h>
+#include <xf86drm.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -44,6 +50,8 @@ struct SessionState {
     std::vector<uint32_t> shm_formats;
     std::vector<DmabufFmt> dmabuf_formats;
     bool has_dmabuf_device = false;
+    size_t dmabuf_device_bytes = 0;
+    dev_t dmabuf_dev = 0;
     bool done = false;
     bool stopped = false;
 };
@@ -105,8 +113,12 @@ static void s_buffer_size(void* d, ext_image_copy_capture_session_v1*, uint32_t 
 static void s_shm_format(void* d, ext_image_copy_capture_session_v1*, uint32_t f) {
     static_cast<SessionState*>(d)->shm_formats.push_back(f);
 }
-static void s_dmabuf_device(void* d, ext_image_copy_capture_session_v1*, wl_array*) {
-    static_cast<SessionState*>(d)->has_dmabuf_device = true;
+static void s_dmabuf_device(void* d, ext_image_copy_capture_session_v1*, wl_array* dev) {
+    auto* s = static_cast<SessionState*>(d);
+    s->has_dmabuf_device = true;
+    s->dmabuf_device_bytes = dev->size;
+    // The payload is a dev_t; only trust it if the size matches exactly.
+    if (dev->size == sizeof(dev_t)) std::memcpy(&s->dmabuf_dev, dev->data, sizeof(dev_t));
 }
 static void s_dmabuf_format(void* d, ext_image_copy_capture_session_v1*, uint32_t f,
                             wl_array* mods) {
@@ -192,9 +204,38 @@ static std::string format_name(uint32_t f) {
     return s;
 }
 
+// Map the advertised dev_t to DRM nodes and print them.
+static void print_dmabuf_device(const SessionState& ss) {
+    if (!ss.has_dmabuf_device) return;
+    if (ss.dmabuf_device_bytes != sizeof(dev_t)) {
+        std::printf("dmabuf device: payload is %zu bytes, expected %zu (not decoded)\n",
+                    ss.dmabuf_device_bytes, sizeof(dev_t));
+        return;
+    }
+    std::printf("dmabuf device: dev_t major=%u minor=%u\n", major(ss.dmabuf_dev),
+                minor(ss.dmabuf_dev));
+    drmDevicePtr dev = nullptr;
+    int rc = drmGetDeviceFromDevId(ss.dmabuf_dev, 0, &dev);
+    if (rc < 0) {
+        std::printf("  drmGetDeviceFromDevId failed: %s\n", std::strerror(-rc));
+        return;
+    }
+    const char* kinds[] = {"primary", "control", "render"};
+    for (int i = 0; i < DRM_NODE_MAX; ++i) {
+        if (dev->available_nodes & (1 << i))
+            std::printf("  %s node: %s\n", i < 3 ? kinds[i] : "other", dev->nodes[i]);
+    }
+    if (dev->bustype == DRM_BUS_PCI && dev->deviceinfo.pci)
+        std::printf("  pci vendor=0x%04x device=0x%04x\n", dev->deviceinfo.pci->vendor_id,
+                    dev->deviceinfo.pci->device_id);
+    drmFreeDevice(&dev);
+}
+
 int main(int argc, char** argv) {
     std::string want = argc > 1 ? argv[1] : "";
     const char* out_path = argc > 2 ? argv[2] : "/tmp/raycast-snap.ppm";
+    int repeats = argc > 3 ? std::atoi(argv[3]) : 1;
+    if (repeats < 1) repeats = 1;
 
     wl_display* display = wl_display_connect(nullptr);
     if (!display) {
@@ -247,6 +288,7 @@ int main(int argc, char** argv) {
     for (uint32_t f : ss.shm_formats) std::printf(" %s", format_name(f).c_str());
     std::printf("\n");
     std::printf("dmabuf device advertised: %s\n", ss.has_dmabuf_device ? "yes" : "no");
+    print_dmabuf_device(ss);
     std::printf("dmabuf formats offered: %zu\n", ss.dmabuf_formats.size());
     for (size_t i = 0; i < ss.dmabuf_formats.size() && i < 12; ++i)
         std::printf("  %s (%zu modifiers)\n", format_name(ss.dmabuf_formats[i].format).c_str(),
@@ -351,13 +393,26 @@ int main(int argc, char** argv) {
         std::perror("fopen");
     }
 
-    FrameState f2;
-    double ms2 = 0;
-    bool ok2 = capture_one(3000, f2, ms2);
-    if (ok2)
-        std::printf("frame 2: ready after %.1f ms\n", ms2);
-    else
-        std::printf("frame 2: %s after %.1f ms\n", f2.failed ? "failed" : "no frame (timeout)", ms2);
+    // Frames after the first wait for new damage; time each wait.
+    std::vector<double> lat;
+    for (int i = 0; i < repeats; ++i) {
+        FrameState fn;
+        double ms = 0;
+        bool ok = capture_one(10000, fn, ms);
+        if (!ok) {
+            std::printf("frame %d: %s after %.1f ms (stopping)\n", i + 2,
+                        fn.failed ? "failed" : "no frame (timeout)", ms);
+            break;
+        }
+        std::printf("frame %d: ready after %.1f ms\n", i + 2, ms);
+        lat.push_back(ms);
+    }
+    if (lat.size() > 1) {
+        std::vector<double> sorted = lat;
+        std::sort(sorted.begin(), sorted.end());
+        std::printf("latency over %zu frames: min %.1f  median %.1f  max %.1f ms\n", lat.size(),
+                    sorted.front(), sorted[sorted.size() / 2], sorted.back());
+    }
 
     munmap(map, size);
     wl_buffer_destroy(buffer);
