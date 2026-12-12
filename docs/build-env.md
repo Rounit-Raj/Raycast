@@ -1,4 +1,4 @@
-# Build environment (verified)
+# Build environment 
 
 ## Toolchain
 - g++ 16.2.1, clang++ 23.1.5
@@ -27,9 +27,9 @@ cmake --build linux/build
 ./linux/scripts/virtual-display.sh up
 ./linux/build/raycast-probe
 ```
-Protocol code is generated at build time from the system XML files (not committed).
+Protocol code is generated at build time from the system XML files
 
-## Verified from our own code (`linux/src/probe.cpp`)
+## Verified from tests (`linux/src/probe.cpp`)
 - Connects to Hyprland and lists outputs with names, modes and positions (matches `hyprctl`).
 - Binds `ext_image_copy_capture_manager_v1` and `ext_output_image_capture_source_manager_v1`.
 - Opens `h264_nvenc` via libavcodec.
@@ -42,4 +42,4 @@ Protocol code is generated at build time from the system XML files (not committe
 
 ## Not yet verified
 - A real capture session on HEADLESS-N (frame delivery, buffer formats, shm vs dmabuf)
-- Frame timing in our own pipeline
+- Frame timing in the pipeline
