@@ -1,4 +1,4 @@
-# Capture client measurements (Phase 2, Steps 17-27)
+# Capture client measurements (Phase 2, Steps 17-29)
 
 Tool: `linux/src/snap.cpp` (`raycast-snap`), a C++ client for `ext-image-copy-capture-v1` with
 `ext-output-image-capture-source-v1`, capturing into a `wl_shm` buffer.
@@ -65,17 +65,36 @@ into frames (`paint_cursors` is bit 1 of the options bitfield; checked in the pr
 - `h264_vaapi`: vaapi (hardware surfaces only)
 - Expected but not verified: XRGB8888 corresponds to ffmpeg `bgr0`.
 
+## Cost of feeding frames to NVENC (`ffmpeg -benchmark`, 600 blank 1080p frames from /dev/zero)
+h264_nvenc with default settings, run as fast as possible; the numbers include reading the
+frames from /dev/zero and ffmpeg's rawvideo handling. Blank frames, so only CPU and throughput
+are meaningful.
+
+| input | CPU (user + system) | per frame | at 60 fps | throughput |
+|-------|---------------------|-----------|-----------|------------|
+| `bgr0` direct, run 1 | 2.786 s | 4.64 ms | about 28 % of a core | 344 fps |
+| `bgr0` direct, run 2 | 2.927 s | 4.88 ms | about 29 % of a core | 333 fps |
+| `nv12` (no conversion needed) | 1.455 s | 2.43 ms | about 15 % of a core | 495 fps |
+| `bgr0` converted to `nv12` by ffmpeg (swscale) | 9.948 s | 16.58 ms | about 99 % of a core | 377 fps |
+
+- Direct RGB input cost about 3.5 times less CPU than converting to NV12 on the CPU first
+  (the conversion run kept about 6 cores busy to reach 377 fps). One run each for nv12 and the
+  conversion; the two direct runs differ by about 5 %.
+- wf-recorder's 31 % (Phase 2) is close to the direct RGB figure here. How wf-recorder passes
+  frames to the encoder was not checked.
+
 ## Decisions so far
 - Do not use the damage rect to decide what to encode.
 - The streamer needs its own frame pacing (re-send the last frame when the compositor sends none).
 - No per-pixel CPU work on every 1080p60 frame.
+- Feed the captured XRGB frames to `h264_nvenc` as `bgr0` without a CPU colour conversion.
 - Cursor handling (painted into the video or sent separately) is undecided.
 
 ## Open
 - Cause of the 36-73 ms stalls at 60 fps.
 - Cause of the idle repaints and of their irregular timing.
 - 30 fps source gave 235 frames in 4.91 s with wf-recorder (48 fps): unexplained.
-- Cost of reading the pixels, converting and uploading them, and encoding (NVENC with `bgr0`,
-  Intel VAAPI with NV12 upload, DMA-BUF import). Intel VAAPI against `/dev/dri/renderD129` is untested.
+- Cost of the real path (our own client handing the shm buffer to NVENC), low-latency encoder
+  settings, DMA-BUF import, and Intel VAAPI against `/dev/dri/renderD129` (untested).
 - Why Hyprland needs about 24 % of a core to composite a 720p60 window on the virtual output.
 - All tests used a 1280x720 window on a 1080p output; 1920x1080 content at 60 fps is untested.
