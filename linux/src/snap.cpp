@@ -1,11 +1,12 @@
 // raycast-snap: capture frames of one Wayland output via ext-image-copy-capture-v1 into a
 // shared-memory buffer, report the buffer formats offered and the DMA-BUF device (mapped to
-// /dev/dri nodes), save the first frame as PPM, then time further frames and report, for
-// each, the damage region, the presentation interval and how many pixels really changed
-// compared with the previous frame.
-// Usage: raycast-snap [output-name] [out.ppm] [repeats]
+// /dev/dri nodes), save the first frame as PPM, then capture more frames and report timing.
+// Usage: raycast-snap [output-name] [out.ppm] [repeats] [mode]
 //   output-name: default first HEADLESS-* output ("" also means default)
 //   repeats:     number of frames to capture after frame 1 (default 1)
+//   mode:        "fast" = no per-frame work (no diff, no copy, no per-frame lines): measures
+//                the raw delivery rate. Anything else = per-frame damage, presentation
+//                interval and pixel diff against the previous frame, plus its processing time.
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/sysmacros.h>
@@ -230,6 +231,17 @@ static DiffStats diff_frames(const uint32_t* cur, const uint32_t* prev, uint32_t
     return s;
 }
 
+// "label: n=.. mean .. median .. p95 .. max .. ms"
+static void print_stats(const char* label, std::vector<double> v) {
+    if (v.empty()) return;
+    std::sort(v.begin(), v.end());
+    double sum = 0;
+    for (double x : v) sum += x;
+    size_t p95 = std::min(v.size() - 1, static_cast<size_t>(static_cast<double>(v.size()) * 0.95));
+    std::printf("%s: n=%zu mean %.2f  median %.2f  p95 %.2f  max %.2f ms\n", label, v.size(),
+                sum / static_cast<double>(v.size()), v[v.size() / 2], v[p95], v.back());
+}
+
 // Dispatch events until done() is true or the timeout passes.
 template <class Pred>
 static bool wait_for(wl_display* d, Pred done, int timeout_ms) {
@@ -298,6 +310,7 @@ int main(int argc, char** argv) {
     const char* out_path = argc > 2 ? argv[2] : "/tmp/raycast-snap.ppm";
     int repeats = argc > 3 ? std::atoi(argv[3]) : 1;
     if (repeats < 1) repeats = 1;
+    const bool fast = argc > 4 && !std::strcmp(argv[4], "fast");
 
     wl_display* display = wl_display_connect(nullptr);
     if (!display) {
@@ -331,6 +344,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     std::printf("output: %s\n", target->name.c_str());
+    std::printf("mode: %s\n", fast ? "fast (no per-frame work)" : "full (diff + per-frame lines)");
 
     ext_image_capture_source_v1* source =
         ext_output_image_capture_source_manager_v1_create_source(g.source_mgr, target->output);
@@ -455,16 +469,19 @@ int main(int argc, char** argv) {
         std::perror("fopen");
     }
 
-    // Keep a copy of frame 1 so later frames can be compared pixel by pixel.
-    std::vector<uint32_t> prev(static_cast<size_t>(w) * h);
-    std::memcpy(prev.data(), map, size);
+    // Keep a copy of frame 1 so later frames can be compared pixel by pixel (full mode only).
+    std::vector<uint32_t> prev;
+    if (!fast) {
+        prev.resize(static_cast<size_t>(w) * h);
+        std::memcpy(prev.data(), map, size);
+    }
 
-    // Frames after the first wait for new damage. Per frame: wait time, damage region,
-    // interval between presentation times, and the real pixel difference to the previous frame.
-    std::vector<double> lat;
-    int identical_frames = 0, changed_frames = 0;
+    // Frames after the first. Presentation intervals come from the compositor's timestamps.
+    std::vector<double> lat, dts, proc;
+    int identical_frames = 0, changed_frames = 0, delivered = 0;
     bool prev_has_time = f1.has_time;
     double prev_present = f1.has_time ? present_seconds(f1) : 0.0;
+    auto loop_start = Clock::now();
     for (int i = 0; i < repeats; ++i) {
         FrameState fn;
         double ms = 0;
@@ -474,35 +491,60 @@ int main(int argc, char** argv) {
                         fn.failed ? "failed" : "no frame (timeout)", ms);
             break;
         }
-        std::printf("frame %d: ready after %7.1f ms, %s", i + 2, ms, damage_text(fn).c_str());
-        if (fn.has_time && prev_has_time)
-            std::printf(", present dt=%.1f ms", (present_seconds(fn) - prev_present) * 1000.0);
-
-        DiffStats ds = diff_frames(static_cast<const uint32_t*>(map), prev.data(), w, h);
-        if (ds.changed == 0) {
-            std::printf(", pixels: identical");
-            ++identical_frames;
-        } else {
-            std::printf(", pixels changed=%zu (%.3f%%) bbox=%u,%u %ux%u maxdelta=%d", ds.changed,
-                        100.0 * static_cast<double>(ds.changed) / (static_cast<double>(w) * h),
-                        ds.x0, ds.y0, ds.x1 - ds.x0, ds.y1 - ds.y0, ds.max_delta);
-            ++changed_frames;
+        ++delivered;
+        double dt_ms = -1.0;
+        if (fn.has_time && prev_has_time) {
+            dt_ms = (present_seconds(fn) - prev_present) * 1000.0;
+            dts.push_back(dt_ms);
         }
-        std::printf("\n");
-        std::memcpy(prev.data(), map, size);
-
         prev_has_time = fn.has_time;
         if (fn.has_time) prev_present = present_seconds(fn);
         lat.push_back(ms);
+
+        if (!fast) {
+            auto p0 = Clock::now();
+            DiffStats ds = diff_frames(static_cast<const uint32_t*>(map), prev.data(), w, h);
+            std::memcpy(prev.data(), map, size);
+            proc.push_back(std::chrono::duration<double, std::milli>(Clock::now() - p0).count());
+
+            std::printf("frame %d: ready after %7.1f ms, %s", i + 2, ms, damage_text(fn).c_str());
+            if (dt_ms >= 0) std::printf(", present dt=%.1f ms", dt_ms);
+            if (ds.changed == 0) {
+                std::printf(", pixels: identical");
+                ++identical_frames;
+            } else {
+                std::printf(", pixels changed=%zu (%.3f%%) bbox=%u,%u %ux%u maxdelta=%d", ds.changed,
+                            100.0 * static_cast<double>(ds.changed) / (static_cast<double>(w) * h),
+                            ds.x0, ds.y0, ds.x1 - ds.x0, ds.y1 - ds.y0, ds.max_delta);
+                ++changed_frames;
+            }
+            std::printf("\n");
+        }
     }
+    double elapsed = std::chrono::duration<double>(Clock::now() - loop_start).count();
+
+    std::printf("delivered: %d frame(s) in %.2f s = %.1f fps\n", delivered, elapsed,
+                elapsed > 0 ? delivered / elapsed : 0.0);
+    print_stats("present dt", dts);
+    size_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+    for (double d : dts) {
+        if (d <= 20) ++b1;
+        else if (d <= 25) ++b2;
+        else if (d <= 50) ++b3;
+        else ++b4;
+    }
+    std::printf("present dt buckets: <=20ms %zu, 20-25ms %zu, 25-50ms %zu, >50ms %zu\n", b1, b2,
+                b3, b4);
+    print_stats("processing per frame (diff+copy)", proc);
     if (lat.size() > 1) {
         std::vector<double> sorted = lat;
         std::sort(sorted.begin(), sorted.end());
         std::printf("latency over %zu frames: min %.1f  median %.1f  max %.1f ms\n", lat.size(),
                     sorted.front(), sorted[sorted.size() / 2], sorted.back());
     }
-    std::printf("summary: %d frame(s) identical to the previous, %d changed\n", identical_frames,
-                changed_frames);
+    if (!fast)
+        std::printf("summary: %d frame(s) identical to the previous, %d changed\n",
+                    identical_frames, changed_frames);
 
     munmap(map, size);
     wl_buffer_destroy(buffer);
