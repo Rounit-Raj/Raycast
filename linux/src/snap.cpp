@@ -1,7 +1,8 @@
 // raycast-snap: capture frames of one Wayland output via ext-image-copy-capture-v1 into a
 // shared-memory buffer, report the buffer formats offered and the DMA-BUF device (mapped to
-// /dev/dri nodes), save the first frame as PPM, then time further frames and report the
-// damage region and presentation interval of each.
+// /dev/dri nodes), save the first frame as PPM, then time further frames and report, for
+// each, the damage region, the presentation interval and how many pixels really changed
+// compared with the previous frame.
 // Usage: raycast-snap [output-name] [out.ppm] [repeats]
 //   output-name: default first HEADLESS-* output ("" also means default)
 //   repeats:     number of frames to capture after frame 1 (default 1)
@@ -67,6 +68,13 @@ struct FrameState {
     bool has_time = false;
     uint64_t sec = 0;
     uint32_t nsec = 0;
+};
+
+// Result of comparing two frames pixel by pixel (alpha / unused byte ignored).
+struct DiffStats {
+    size_t changed = 0;
+    uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // bounding box of changed pixels (x1,y1 exclusive)
+    int max_delta = 0;                         // largest per-channel difference seen
 };
 
 // ---- wl_output (only the name matters here) ----
@@ -186,6 +194,40 @@ static std::string damage_text(const FrameState& f) {
     std::snprintf(buf, sizeof buf, "damage=%d rect(s) bbox=%d,%d %dx%d", f.damage_events, f.bx0,
                   f.by0, f.bx1 - f.bx0, f.by1 - f.by0);
     return buf;
+}
+
+// Compare two w*h frames of 32-bit pixels. The top byte (alpha / unused X) is masked out.
+static DiffStats diff_frames(const uint32_t* cur, const uint32_t* prev, uint32_t w, uint32_t h) {
+    constexpr uint32_t kMask = 0x00FFFFFFu;
+    DiffStats s;
+    bool any = false;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t* c = cur + static_cast<size_t>(y) * w;
+        const uint32_t* p = prev + static_cast<size_t>(y) * w;
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t a = c[x] & kMask, b = p[x] & kMask;
+            if (a == b) continue;
+            ++s.changed;
+            if (!any) {
+                s.x0 = x;
+                s.y0 = y;
+                s.x1 = x + 1;
+                s.y1 = y + 1;
+                any = true;
+            } else {
+                s.x0 = std::min(s.x0, x);
+                s.y0 = std::min(s.y0, y);
+                s.x1 = std::max(s.x1, x + 1);
+                s.y1 = std::max(s.y1, y + 1);
+            }
+            for (int sh = 0; sh < 24; sh += 8) {
+                int d = std::abs(static_cast<int>((a >> sh) & 0xFF) -
+                                 static_cast<int>((b >> sh) & 0xFF));
+                s.max_delta = std::max(s.max_delta, d);
+            }
+        }
+    }
+    return s;
 }
 
 // Dispatch events until done() is true or the timeout passes.
@@ -413,9 +455,14 @@ int main(int argc, char** argv) {
         std::perror("fopen");
     }
 
+    // Keep a copy of frame 1 so later frames can be compared pixel by pixel.
+    std::vector<uint32_t> prev(static_cast<size_t>(w) * h);
+    std::memcpy(prev.data(), map, size);
+
     // Frames after the first wait for new damage. Per frame: wait time, damage region,
-    // and the interval between this frame's presentation time and the previous one's.
+    // interval between presentation times, and the real pixel difference to the previous frame.
     std::vector<double> lat;
+    int identical_frames = 0, changed_frames = 0;
     bool prev_has_time = f1.has_time;
     double prev_present = f1.has_time ? present_seconds(f1) : 0.0;
     for (int i = 0; i < repeats; ++i) {
@@ -430,7 +477,20 @@ int main(int argc, char** argv) {
         std::printf("frame %d: ready after %7.1f ms, %s", i + 2, ms, damage_text(fn).c_str());
         if (fn.has_time && prev_has_time)
             std::printf(", present dt=%.1f ms", (present_seconds(fn) - prev_present) * 1000.0);
+
+        DiffStats ds = diff_frames(static_cast<const uint32_t*>(map), prev.data(), w, h);
+        if (ds.changed == 0) {
+            std::printf(", pixels: identical");
+            ++identical_frames;
+        } else {
+            std::printf(", pixels changed=%zu (%.3f%%) bbox=%u,%u %ux%u maxdelta=%d", ds.changed,
+                        100.0 * static_cast<double>(ds.changed) / (static_cast<double>(w) * h),
+                        ds.x0, ds.y0, ds.x1 - ds.x0, ds.y1 - ds.y0, ds.max_delta);
+            ++changed_frames;
+        }
         std::printf("\n");
+        std::memcpy(prev.data(), map, size);
+
         prev_has_time = fn.has_time;
         if (fn.has_time) prev_present = present_seconds(fn);
         lat.push_back(ms);
@@ -441,6 +501,8 @@ int main(int argc, char** argv) {
         std::printf("latency over %zu frames: min %.1f  median %.1f  max %.1f ms\n", lat.size(),
                     sorted.front(), sorted[sorted.size() / 2], sorted.back());
     }
+    std::printf("summary: %d frame(s) identical to the previous, %d changed\n", identical_frames,
+                changed_frames);
 
     munmap(map, size);
     wl_buffer_destroy(buffer);
