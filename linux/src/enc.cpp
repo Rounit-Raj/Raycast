@@ -1,0 +1,471 @@
+// raycast-enc: capture frames of one Wayland output via ext-image-copy-capture-v1 into a
+// shared-memory buffer and encode them with h264_nvenc (libavcodec), feeding the shm buffer
+// directly as bgr0/bgra. Writes a raw H.264 (Annex B) file and reports achieved fps, CPU use
+// and per-frame encode time.
+// Usage: raycast-enc [output-name] [out.h264] [frames] [fps]
+//   output-name: default first HEADLESS-* output ("" also means default)
+//   out.h264:    default /tmp/raycast-enc.h264
+//   frames:      number of frames to capture and encode (default 600)
+//   fps:         encoder frame rate / timestamp base (default 60)
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include <wayland-client.h>
+#include "ext-image-capture-source-v1-client-protocol.h"
+#include "ext-image-copy-capture-v1-client-protocol.h"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/buffer.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/pixfmt.h>
+}
+
+using Clock = std::chrono::steady_clock;
+
+struct OutputInfo {
+    wl_output* output = nullptr;
+    std::string name;
+};
+
+struct Globals {
+    wl_shm* shm = nullptr;
+    ext_image_copy_capture_manager_v1* copy_mgr = nullptr;
+    ext_output_image_capture_source_manager_v1* source_mgr = nullptr;
+    std::vector<std::unique_ptr<OutputInfo>> outputs;
+};
+
+struct SessionState {
+    uint32_t width = 0, height = 0;
+    std::vector<uint32_t> shm_formats;
+    bool done = false;
+    bool stopped = false;
+};
+
+struct FrameState {
+    bool ready = false, failed = false;
+    uint32_t fail_reason = 0;
+    bool has_time = false;
+    uint64_t sec = 0;
+    uint32_t nsec = 0;
+};
+
+// ---- wl_output (only the name matters here) ----
+static void out_geometry(void*, wl_output*, int32_t, int32_t, int32_t, int32_t, int32_t,
+                         const char*, const char*, int32_t) {}
+static void out_mode(void*, wl_output*, uint32_t, int32_t, int32_t, int32_t) {}
+static void out_done(void*, wl_output*) {}
+static void out_scale(void*, wl_output*, int32_t) {}
+static void out_name(void* d, wl_output*, const char* name) {
+    static_cast<OutputInfo*>(d)->name = name;
+}
+static void out_description(void*, wl_output*, const char*) {}
+static const wl_output_listener kOutputListener = {
+    .geometry = out_geometry, .mode = out_mode, .done = out_done,
+    .scale = out_scale, .name = out_name, .description = out_description};
+
+// ---- registry ----
+static void on_global(void* data, wl_registry* reg, uint32_t name, const char* iface,
+                      uint32_t version) {
+    auto* g = static_cast<Globals*>(data);
+    if (!std::strcmp(iface, wl_shm_interface.name)) {
+        g->shm = static_cast<wl_shm*>(wl_registry_bind(reg, name, &wl_shm_interface, 1));
+    } else if (!std::strcmp(iface, ext_image_copy_capture_manager_v1_interface.name)) {
+        g->copy_mgr = static_cast<ext_image_copy_capture_manager_v1*>(
+            wl_registry_bind(reg, name, &ext_image_copy_capture_manager_v1_interface, 1));
+    } else if (!std::strcmp(iface, ext_output_image_capture_source_manager_v1_interface.name)) {
+        g->source_mgr = static_cast<ext_output_image_capture_source_manager_v1*>(
+            wl_registry_bind(reg, name, &ext_output_image_capture_source_manager_v1_interface, 1));
+    } else if (!std::strcmp(iface, wl_output_interface.name)) {
+        auto o = std::make_unique<OutputInfo>();
+        o->output = static_cast<wl_output*>(
+            wl_registry_bind(reg, name, &wl_output_interface, std::min<uint32_t>(version, 4)));
+        wl_output_add_listener(o->output, &kOutputListener, o.get());
+        g->outputs.push_back(std::move(o));
+    }
+}
+static void on_global_remove(void*, wl_registry*, uint32_t) {}
+static const wl_registry_listener kRegistryListener = {on_global, on_global_remove};
+
+// ---- capture session ----
+static void s_buffer_size(void* d, ext_image_copy_capture_session_v1*, uint32_t w, uint32_t h) {
+    auto* s = static_cast<SessionState*>(d);
+    s->width = w;
+    s->height = h;
+}
+static void s_shm_format(void* d, ext_image_copy_capture_session_v1*, uint32_t f) {
+    static_cast<SessionState*>(d)->shm_formats.push_back(f);
+}
+static void s_dmabuf_device(void*, ext_image_copy_capture_session_v1*, wl_array*) {}
+static void s_dmabuf_format(void*, ext_image_copy_capture_session_v1*, uint32_t, wl_array*) {}
+static void s_done(void* d, ext_image_copy_capture_session_v1*) {
+    static_cast<SessionState*>(d)->done = true;
+}
+static void s_stopped(void* d, ext_image_copy_capture_session_v1*) {
+    static_cast<SessionState*>(d)->stopped = true;
+}
+static const ext_image_copy_capture_session_v1_listener kSessionListener = {
+    .buffer_size = s_buffer_size, .shm_format = s_shm_format, .dmabuf_device = s_dmabuf_device,
+    .dmabuf_format = s_dmabuf_format, .done = s_done, .stopped = s_stopped};
+
+// ---- capture frame ----
+static void f_transform(void*, ext_image_copy_capture_frame_v1*, uint32_t) {}
+static void f_damage(void*, ext_image_copy_capture_frame_v1*, int32_t, int32_t, int32_t,
+                     int32_t) {}
+static void f_presentation_time(void* d, ext_image_copy_capture_frame_v1*, uint32_t hi,
+                                uint32_t lo, uint32_t nsec) {
+    auto* f = static_cast<FrameState*>(d);
+    f->has_time = true;
+    f->sec = (static_cast<uint64_t>(hi) << 32) | lo;
+    f->nsec = nsec;
+}
+static void f_ready(void* d, ext_image_copy_capture_frame_v1*) {
+    static_cast<FrameState*>(d)->ready = true;
+}
+static void f_failed(void* d, ext_image_copy_capture_frame_v1*, uint32_t reason) {
+    auto* f = static_cast<FrameState*>(d);
+    f->failed = true;
+    f->fail_reason = reason;
+}
+static const ext_image_copy_capture_frame_v1_listener kFrameListener = {
+    .transform = f_transform, .damage = f_damage, .presentation_time = f_presentation_time,
+    .ready = f_ready, .failed = f_failed};
+
+static double present_seconds(const FrameState& f) {
+    return static_cast<double>(f.sec) + static_cast<double>(f.nsec) * 1e-9;
+}
+
+// Dispatch events until done() is true or the timeout passes.
+template <class Pred>
+static bool wait_for(wl_display* d, Pred done, int timeout_ms) {
+    auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (!done()) {
+        while (wl_display_prepare_read(d) != 0) wl_display_dispatch_pending(d);
+        if (wl_display_flush(d) < 0 && errno != EAGAIN) {
+            wl_display_cancel_read(d);
+            return false;
+        }
+        int remaining = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             deadline - Clock::now()).count());
+        if (remaining <= 0) {
+            wl_display_cancel_read(d);
+            return done();
+        }
+        pollfd pfd{wl_display_get_fd(d), POLLIN, 0};
+        int r = poll(&pfd, 1, remaining);
+        if (r > 0) {
+            if (wl_display_read_events(d) < 0) return false;
+        } else {
+            wl_display_cancel_read(d);
+        }
+        wl_display_dispatch_pending(d);
+    }
+    return true;
+}
+
+static std::string format_name(uint32_t f) {
+    if (f == WL_SHM_FORMAT_ARGB8888) return "ARGB8888";
+    if (f == WL_SHM_FORMAT_XRGB8888) return "XRGB8888";
+    char s[5] = {static_cast<char>(f), static_cast<char>(f >> 8), static_cast<char>(f >> 16),
+                 static_cast<char>(f >> 24), 0};
+    return s;
+}
+
+// "label: n=.. mean .. median .. p95 .. max .. ms"
+static void print_stats(const char* label, std::vector<double> v) {
+    if (v.empty()) return;
+    std::sort(v.begin(), v.end());
+    double sum = 0;
+    for (double x : v) sum += x;
+    size_t p95 = std::min(v.size() - 1, static_cast<size_t>(static_cast<double>(v.size()) * 0.95));
+    std::printf("%s: n=%zu mean %.2f  median %.2f  p95 %.2f  max %.2f ms\n", label, v.size(),
+                sum / static_cast<double>(v.size()), v[v.size() / 2], v[p95], v.back());
+}
+
+static std::string av_err(int code) {
+    char buf[AV_ERROR_MAX_STRING_SIZE] = {0};
+    av_strerror(code, buf, sizeof buf);
+    return buf;
+}
+
+static double cpu_seconds() {
+    rusage ru{};
+    getrusage(RUSAGE_SELF, &ru);
+    return static_cast<double>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) +
+           static_cast<double>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) * 1e-6;
+}
+
+static void noop_free(void*, uint8_t*) {}
+
+int main(int argc, char** argv) {
+    std::string want = argc > 1 ? argv[1] : "";
+    const char* out_path = argc > 2 ? argv[2] : "/tmp/raycast-enc.h264";
+    int total = argc > 3 ? std::atoi(argv[3]) : 600;
+    int fps = argc > 4 ? std::atoi(argv[4]) : 60;
+    if (total < 1) total = 1;
+    if (fps < 1) fps = 60;
+
+    // ---- Wayland setup ----
+    wl_display* display = wl_display_connect(nullptr);
+    if (!display) {
+        std::fprintf(stderr, "cannot connect to the wayland display\n");
+        return 1;
+    }
+    Globals g;
+    wl_registry* registry = wl_display_get_registry(display);
+    wl_registry_add_listener(registry, &kRegistryListener, &g);
+    wl_display_roundtrip(display);
+    wl_display_roundtrip(display);
+
+    if (!g.shm || !g.copy_mgr || !g.source_mgr) {
+        std::fprintf(stderr, "missing globals: wl_shm=%d copy_mgr=%d source_mgr=%d\n", !!g.shm,
+                     !!g.copy_mgr, !!g.source_mgr);
+        return 1;
+    }
+
+    OutputInfo* target = nullptr;
+    for (auto& o : g.outputs) {
+        bool match = want.empty() ? o->name.rfind("HEADLESS-", 0) == 0 : o->name == want;
+        if (match) {
+            target = o.get();
+            break;
+        }
+    }
+    if (!target) {
+        std::fprintf(stderr, "output not found (wanted '%s'); available:", want.c_str());
+        for (auto& o : g.outputs) std::fprintf(stderr, " %s", o->name.c_str());
+        std::fprintf(stderr, "\n");
+        return 1;
+    }
+    std::printf("output: %s\n", target->name.c_str());
+
+    ext_image_capture_source_v1* source =
+        ext_output_image_capture_source_manager_v1_create_source(g.source_mgr, target->output);
+    ext_image_copy_capture_session_v1* session =
+        ext_image_copy_capture_manager_v1_create_session(g.copy_mgr, source, 0);
+    SessionState ss;
+    ext_image_copy_capture_session_v1_add_listener(session, &kSessionListener, &ss);
+
+    if (!wait_for(display, [&] { return ss.done || ss.stopped; }, 3000) || ss.stopped) {
+        std::fprintf(stderr, "session did not become ready (stopped=%d, wl error=%d)\n",
+                     ss.stopped, wl_display_get_error(display));
+        return 1;
+    }
+    std::printf("session buffer size: %ux%u\n", ss.width, ss.height);
+
+    // The shm buffer is handed to the encoder as is, so only formats with an exact
+    // libavcodec equivalent are accepted: XRGB8888 (bytes B,G,R,X) = bgr0, ARGB8888 = bgra.
+    uint32_t chosen = 0;
+    AVPixelFormat pix_fmt = AV_PIX_FMT_NONE;
+    if (std::find(ss.shm_formats.begin(), ss.shm_formats.end(), WL_SHM_FORMAT_XRGB8888) !=
+        ss.shm_formats.end()) {
+        chosen = WL_SHM_FORMAT_XRGB8888;
+        pix_fmt = AV_PIX_FMT_BGR0;
+    } else if (std::find(ss.shm_formats.begin(), ss.shm_formats.end(), WL_SHM_FORMAT_ARGB8888) !=
+               ss.shm_formats.end()) {
+        chosen = WL_SHM_FORMAT_ARGB8888;
+        pix_fmt = AV_PIX_FMT_BGRA;
+    } else {
+        std::fprintf(stderr, "neither XRGB8888 nor ARGB8888 offered\n");
+        return 1;
+    }
+    std::printf("shm format: %s -> libavcodec pix_fmt %s\n", format_name(chosen).c_str(),
+                av_get_pix_fmt_name(pix_fmt));
+
+    const uint32_t w = ss.width, h = ss.height, stride = w * 4;
+    const size_t size = static_cast<size_t>(stride) * h;
+    int fd = memfd_create("raycast-enc", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) < 0) {
+        std::perror("memfd");
+        return 1;
+    }
+    void* map = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        std::perror("mmap");
+        return 1;
+    }
+    wl_shm_pool* pool = wl_shm_create_pool(g.shm, fd, static_cast<int32_t>(size));
+    wl_buffer* buffer = wl_shm_pool_create_buffer(pool, 0, w, h, stride, chosen);
+    wl_shm_pool_destroy(pool);
+    close(fd);
+
+    // ---- Encoder setup ----
+    const AVCodec* codec = avcodec_find_encoder_by_name("h264_nvenc");
+    if (!codec) {
+        std::fprintf(stderr, "encoder h264_nvenc not found\n");
+        return 1;
+    }
+    AVCodecContext* ctx = avcodec_alloc_context3(codec);
+    ctx->width = static_cast<int>(w);
+    ctx->height = static_cast<int>(h);
+    ctx->pix_fmt = pix_fmt;
+    ctx->time_base = AVRational{1, fps};
+    ctx->framerate = AVRational{fps, 1};
+    ctx->gop_size = fps;  // keyframe every second
+    ctx->max_b_frames = 0;
+    ctx->bit_rate = 20'000'000;
+    auto set_opt = [&](const char* k, const char* v) {
+        int r = av_opt_set(ctx->priv_data, k, v, 0);
+        std::printf("  option %s=%s -> %s\n", k, v, r < 0 ? av_err(r).c_str() : "ok");
+    };
+    std::printf("encoder: %s, %dx%d @ %d fps, %lld bit/s\n", codec->name, ctx->width, ctx->height,
+                fps, static_cast<long long>(ctx->bit_rate));
+    set_opt("preset", "p1");
+    set_opt("tune", "ll");
+    set_opt("zerolatency", "1");
+    int r = avcodec_open2(ctx, codec, nullptr);
+    if (r < 0) {
+        std::fprintf(stderr, "avcodec_open2 failed: %s\n", av_err(r).c_str());
+        return 1;
+    }
+
+    // The frame points at the shm mapping. A refcounted wrapper with a no-op free makes
+    // libavcodec reference the buffer instead of copying it.
+    AVFrame* frame = av_frame_alloc();
+    frame->format = pix_fmt;
+    frame->width = static_cast<int>(w);
+    frame->height = static_cast<int>(h);
+    frame->data[0] = static_cast<uint8_t*>(map);
+    frame->linesize[0] = static_cast<int>(stride);
+    frame->buf[0] = av_buffer_create(static_cast<uint8_t*>(map), size, noop_free, nullptr,
+                                     AV_BUFFER_FLAG_READONLY);
+    AVPacket* pkt = av_packet_alloc();
+
+    FILE* out = std::fopen(out_path, "wb");
+    if (!out) {
+        std::perror("fopen");
+        return 1;
+    }
+
+    // ---- Capture + encode loop ----
+    auto capture_one = [&](int timeout_ms, FrameState& fs, double& ms) -> bool {
+        fs = FrameState{};
+        auto* f = ext_image_copy_capture_session_v1_create_frame(session);
+        ext_image_copy_capture_frame_v1_add_listener(f, &kFrameListener, &fs);
+        ext_image_copy_capture_frame_v1_attach_buffer(f, buffer);
+        ext_image_copy_capture_frame_v1_damage_buffer(f, 0, 0, w, h);
+        auto t0 = Clock::now();
+        ext_image_copy_capture_frame_v1_capture(f);
+        wait_for(display, [&] { return fs.ready || fs.failed || ss.stopped; }, timeout_ms);
+        ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        ext_image_copy_capture_frame_v1_destroy(f);
+        return fs.ready;
+    };
+
+    std::vector<Clock::time_point> send_time(static_cast<size_t>(total));
+    std::vector<double> wait_ms, present_dt, send_ms, enc_ms;
+    size_t bytes_out = 0;
+    int captured = 0, packets = 0;
+    bool prev_has_time = false;
+    double prev_present = 0.0;
+
+    auto drain = [&]() -> bool {
+        for (;;) {
+            int rr = avcodec_receive_packet(ctx, pkt);
+            if (rr == AVERROR(EAGAIN) || rr == AVERROR_EOF) return true;
+            if (rr < 0) {
+                std::fprintf(stderr, "receive_packet: %s\n", av_err(rr).c_str());
+                return false;
+            }
+            if (pkt->pts >= 0 && pkt->pts < total)
+                enc_ms.push_back(std::chrono::duration<double, std::milli>(
+                                     Clock::now() - send_time[static_cast<size_t>(pkt->pts)])
+                                     .count());
+            std::fwrite(pkt->data, 1, static_cast<size_t>(pkt->size), out);
+            bytes_out += static_cast<size_t>(pkt->size);
+            ++packets;
+            av_packet_unref(pkt);
+        }
+    };
+
+    double cpu0 = cpu_seconds();
+    auto t_start = Clock::now();
+    bool ok = true;
+    for (int i = 0; i < total; ++i) {
+        FrameState fs;
+        double ms = 0;
+        if (!capture_one(10000, fs, ms)) {
+            std::printf("frame %d: %s after %.1f ms (stopping)\n", i,
+                        fs.failed ? "capture failed" : "no frame (timeout)", ms);
+            break;
+        }
+        ++captured;
+        wait_ms.push_back(ms);
+        if (fs.has_time && prev_has_time)
+            present_dt.push_back((present_seconds(fs) - prev_present) * 1000.0);
+        prev_has_time = fs.has_time;
+        if (fs.has_time) prev_present = present_seconds(fs);
+
+        frame->pts = i;
+        send_time[static_cast<size_t>(i)] = Clock::now();
+        int sr = avcodec_send_frame(ctx, frame);
+        send_ms.push_back(std::chrono::duration<double, std::milli>(
+                              Clock::now() - send_time[static_cast<size_t>(i)]).count());
+        if (sr < 0) {
+            std::fprintf(stderr, "send_frame: %s\n", av_err(sr).c_str());
+            ok = false;
+            break;
+        }
+        if (!drain()) {
+            ok = false;
+            break;
+        }
+    }
+    avcodec_send_frame(ctx, nullptr);  // flush
+    drain();
+    double wall = std::chrono::duration<double>(Clock::now() - t_start).count();
+    double cpu = cpu_seconds() - cpu0;
+    std::fclose(out);
+
+    // ---- Report ----
+    std::printf("\ncaptured %d frame(s), %d packet(s) in %.2f s = %.1f fps%s\n", captured, packets,
+                wall, wall > 0 ? captured / wall : 0.0, ok ? "" : " (stopped on error)");
+    std::printf("output: %s, %zu bytes (%.2f Mbit/s at %.1f fps)\n", out_path, bytes_out,
+                wall > 0 ? static_cast<double>(bytes_out) * 8.0 / wall / 1e6 : 0.0,
+                wall > 0 ? captured / wall : 0.0);
+    std::printf("process CPU: %.3f s over %.2f s wall = %.1f%% of one core, %.2f ms per frame\n",
+                cpu, wall, wall > 0 ? 100.0 * cpu / wall : 0.0,
+                captured > 0 ? 1000.0 * cpu / captured : 0.0);
+    if (!enc_ms.empty()) std::printf("first frame encode latency: %.2f ms\n", enc_ms.front());
+    print_stats("capture wait", wait_ms);
+    print_stats("present dt", present_dt);
+    print_stats("send_frame call", send_ms);
+    print_stats("encode latency (send -> packet)", enc_ms);
+    size_t b1 = 0, b2 = 0, b3 = 0, b4 = 0;
+    for (double d : present_dt) {
+        if (d <= 20) ++b1;
+        else if (d <= 25) ++b2;
+        else if (d <= 50) ++b3;
+        else ++b4;
+    }
+    std::printf("present dt buckets: <=20ms %zu, 20-25ms %zu, 25-50ms %zu, >50ms %zu\n", b1, b2,
+                b3, b4);
+
+    av_packet_free(&pkt);
+    av_frame_free(&frame);
+    avcodec_free_context(&ctx);
+    munmap(map, size);
+    wl_buffer_destroy(buffer);
+    ext_image_copy_capture_session_v1_destroy(session);
+    ext_image_capture_source_v1_destroy(source);
+    ext_image_copy_capture_manager_v1_destroy(g.copy_mgr);
+    ext_output_image_capture_source_manager_v1_destroy(g.source_mgr);
+    wl_display_disconnect(display);
+    return ok ? 0 : 1;
+}

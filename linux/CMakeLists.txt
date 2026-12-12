@@ -57,3 +57,7 @@ target_link_libraries(raycast-probe PRIVATE wlproto PkgConfig::FFMPEG)
 add_executable(raycast-snap src/snap.cpp)
 target_compile_options(raycast-snap PRIVATE -Wall -Wextra)
 target_link_libraries(raycast-snap PRIVATE wlproto PkgConfig::LIBDRM)
+
+add_executable(raycast-enc src/enc.cpp)
+target_compile_options(raycast-enc PRIVATE -Wall -Wextra)
+target_link_libraries(raycast-enc PRIVATE wlproto PkgConfig::FFMPEG)
