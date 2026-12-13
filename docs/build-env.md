@@ -35,10 +35,23 @@
   (`37.0.0p1-android-tools`) is a different build; two builds make each client restart the
   other's adb server and drop connections. `android-tools` stays installed (it also provides fastboot).
 
+### Target device (verified over adb)
+- Xiaomi Pad 7 (model code `2410CRP4CI`), Android 16, API level 36, `ro.board.platform` = pineapple
+- Codec config `/vendor/etc/media_codecs_pineapple.xml` (which variant file the device loads is not verified):
+  - `c2.qti.avc.decoder`: size up to 4096x2176, bitrate up to 100 Mbit/s, frame rate up to 480,
+    performance point 1920x1080 = 240 fps, `adaptive-playback`, no `low-latency` feature listed
+  - `c2.qti.avc.decoder.low_latency`: same limits plus `Feature low-latency`
+  - `c2.qti.avc.decoder.secure` needs secure playback (not usable); software fallback `c2.android.avc.decoder`
+- Our stream (1080p60, 20 Mbit/s) is inside these limits; profile/level support is not listed in this file.
+
+### Decisions (client, starting choices, not measured)
+- Decoder: try `c2.qti.avc.decoder.low_latency` by name; compare with the generic decoder plus
+  `KEY_LOW_LATENCY` in Phase 4.
+- `minSdk` 30 (for `KEY_LOW_LATENCY`), `targetSdk` 36 (device).
+
 ### Not yet verified
 - A Gradle build with JDK 17 (JDK 17 was chosen as a safe LTS baseline, not from a compatibility table)
-- Tablet (Xiaomi Pad 7) connection over adb, its Android version, and the API level to target
-
+- Decoder behaviour in the app: `MediaCodecList` output, profile/level, effect of the low-latency options, which codec config file is loaded\n
 ## Build
 ```bash
 cmake -S linux -B linux/build -G Ninja
