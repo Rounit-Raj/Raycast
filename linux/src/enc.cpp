@@ -220,6 +220,7 @@ int main(int argc, char** argv) {
     int fps = argc > 4 ? std::atoi(argv[4]) : 60;
     if (total < 1) total = 1;
     if (fps < 1) fps = 60;
+    const char* delay_opt = argc > 5 ? argv[5] : nullptr;
 
     // ---- Wayland setup ----
     wl_display* display = wl_display_connect(nullptr);
@@ -329,6 +330,7 @@ int main(int argc, char** argv) {
     set_opt("preset", "p1");
     set_opt("tune", "ll");
     set_opt("zerolatency", "1");
+    if (delay_opt) set_opt("delay", delay_opt);
     int r = avcodec_open2(ctx, codec, nullptr);
     if (r < 0) {
         std::fprintf(stderr, "avcodec_open2 failed: %s\n", av_err(r).c_str());
