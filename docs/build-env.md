@@ -20,6 +20,25 @@
 ## Other
 - libdrm 2.4.134, gbm 26.2.7, egl 1.5 (for a possible zero-copy path later)
 
+## Android toolchain (Step 34)
+- Android Studio 2026.2.3.6-1 (AUR `android-studio`), with its bundled JDK at
+  `/opt/android-studio/jbr/bin/java`
+- System JDK: `jdk17-openjdk`, set as the default (`archlinux-java status` shows `java-17-openjdk`)
+- SDK at `~/Android/Sdk`: platform `android-37.0`, build-tools `36.0.0`, `platform-tools`
+  (adb `37.0.3-16887417`), plus emulator and system-images (unused, we test on the real tablet)
+- `~/.zshrc`:
+  ```bash
+  export ANDROID_HOME="$HOME/Android/Sdk"
+  export PATH="$ANDROID_HOME/platform-tools:$PATH"
+  ```
+- Decision: use the SDK `adb` everywhere. The system `android-tools` adb
+  (`37.0.0p1-android-tools`) is a different build; two builds make each client restart the
+  other's adb server and drop connections. `android-tools` stays installed (it also provides fastboot).
+
+### Not yet verified
+- A Gradle build with JDK 17 (JDK 17 was chosen as a safe LTS baseline, not from a compatibility table)
+- Tablet (Xiaomi Pad 7) connection over adb, its Android version, and the API level to target
+
 ## Build
 ```bash
 cmake -S linux -B linux/build -G Ninja
