@@ -51,7 +51,8 @@
 
 ### Not yet verified
 - A Gradle build with JDK 17 (JDK 17 was chosen as a safe LTS baseline, not from a compatibility table)
-- Decoder behaviour in the app: `MediaCodecList` output, profile/level, effect of the low-latency options, which codec config file is loaded\n
+- Decoder behaviour in the app: `MediaCodecList` output, profile/level, effect of the low-latency options, which codec config file is loaded
+
 ## Build
 ```bash
 cmake -S linux -B linux/build -G Ninja
