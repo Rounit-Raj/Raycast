@@ -150,3 +150,21 @@ Hyprland CPU (5 s samples of `top`, first sample ignored, `enc` with default del
 - Why Hyprland needed about 24 % of a core to composite a 720p60 window on the virtual output in the
   earlier measurement, while the Step 30 session measured 7-11 % without capture.
 - All tests used a 1280x720 window on a 1080p output; 1920x1080 content at 60 fps is untested.
+
+## Step 32: Hyprland CPU cost while capturing with raycast-enc2
+
+Method: `linux/scripts/hypr-cpu.sh base|enc`. `top -b -n 7 -d 5` on the Hyprland PID; the first sample is discarded and the
+mean of samples 3-7 is taken. The encoder starts at t=5 s and runs 1800 frames at 60 fps (30 s), so samples 3-7 lie fully
+inside the encoding window. Setup: HEADLESS-1 (1920x1080), one ffplay testsrc2 1280x720@60 window on it.
+
+| Run | Hyprland CPU |
+|---|---|
+| baseline (no capture) | 7.6 % |
+| raycast-enc2 running | 22.7 % |
+| difference | +15.1 points of one core |
+
+raycast-enc2 in the same run: 60.0 fps, 1800 packets, 17.4 % of one core, latency ready->packet median 5.11 ms,
+0 present intervals above 25 ms, buffer wait 0.00 ms (encoder never behind).
+
+Not verified: which part of Hyprland's added cost is responsible (shm copy, damage tracking, rendering); run-to-run
+variance (one run per mode).
