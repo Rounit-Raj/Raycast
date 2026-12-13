@@ -1,8 +1,8 @@
 # Streaming design (Phase 3, Step 33)
 
-Status: sender (linux/src/stream.cpp) and reference receiver (linux/tools/raycast_recv.py) built; loopback test passed; overflow policy not yet tested.
+Status: sender (linux/src/stream.cpp) and reference receiver (linux/tools/raycast_recv.py) built; loopback test and slow-receiver overflow test passed.
 
-## Verified (from raycast-enc2 runs, HEADLESS-1, testsrc2 1280x720@60, 600 frames)
+## Verified (from raycast-enc2 and raycast-stream runs, HEADLESS-1, testsrc2 1280x720@60, 600 frames)
 
 - enc2: 59.3 fps, 17.6 % of one core, latency ready -> packet median 5.16 ms (p95 6.02, max 16.38).
 - Packet sizes: file 25600045 bytes (about 42.7 KB per packet on average); three largest 79613, 82409, 89031 bytes. This is test-pattern content only, not a real desktop.
@@ -13,22 +13,25 @@ Status: sender (linux/src/stream.cpp) and reference receiver (linux/tools/raycas
 - Loopback sender test (raycast-stream, 600 frames, queue 30, receiver in connect mode): 600 packets, 10 keyframes, no protocol error, first pts 0, last pts 9997758 us, pts never backwards. Payload bytes received 25718803 = bytes encoded; bytes sent 25726603 = encoded + 600 x 13. ffprobe of the received file: 600 packets, 1920x1080. 59.9 fps, 17.8 % of one core, latency ready -> packet median 5.15 ms (p95 5.94, max 7.51), send call mean 0.09 ms (max 0.19), max queue depth 1 of 30, 0 dropped.
 - Every keyframe AVPacket carries SPS/PPS before the IDR slice: the receiver rejects keyframe packets that do not start with SPS and rejected none.
 - Loopback only: says nothing about Wi-Fi, TCP congestion or head-of-line blocking.
+- Slow-receiver run (receiver sleeping 50 ms per packet, queue 30, 600 frames): capture and encode unaffected (59.7 fps, latency ready -> packet median 5.18 ms, p95 6.21; present gaps 594 <=20 ms, 5 in 20-25 ms, 0 above 25 ms) while one send() call blocked for up to 1260 ms (mean 35.26 ms). Queue reached 30 of 30; 319 packets dropped in 6 runs, 281 sent (281 + 319 = 600); the receiver got 281 packets (7 keyframes, 12622517 payload bytes), pts never backwards, last pts 9434255 us. ffmpeg decode of the received file: exit 0, empty log; ffprobe: 281 frames. Dropping until the next keyframe resumes cleanly.
 
 ## Decisions
 
 - Threads: capture -> encoder thread -> bounded queue -> sender thread. A blocking send() must not stall the encoder.
 - Transport: TCP first (simple, lossless), TCP_NODELAY on so small packets are not held by Nagle's algorithm.
 - Framing: TCP has no message boundaries, so every packet gets a header. Payload is H.264 Annex B.
+
+```
 Header size: 13 bytes
 Byte order: little-endian
 
-Offset Size Field
-0 4 payload_length (u32)
-4 8 pts (i64, microseconds since the first frame's capture-ready time)
-12 1 flags (bit 0 = keyframe)
+Offset  Size  Field
+0       4     payload_length (u32)
+4       8     pts (i64, microseconds since the first frame's capture-ready time)
+12      1     flags (bit 0 = keyframe)
 
 Payload: payload_length bytes of H.264 Annex B data.
-
+```
 
 - Reserved flag bits must be zero. A set reserved bit is a protocol error: the receiver closes the connection.
 - MAX_PAYLOAD = 4 MiB (4194304 bytes). A larger payload_length is a protocol error: the receiver closes the connection. Revisit if the bitrate changes.
@@ -38,14 +41,16 @@ Payload: payload_length bytes of H.264 Annex B data.
 - No magic number, version, checksum or extra metadata for now. Add them only if stream resynchronization, protocol negotiation or corruption detection is needed (for example when moving to UDP).
 - pts: the encoder-side AVPacket pts stays the frame index (drain() uses it to index ready_time[]). The sender converts it to microseconds using ready_time. This is capture-arrival time, not display time.
 - Implemented in linux/src/stream.cpp: the PC listens (127.0.0.1:5600 for now) and the receiver connects; one packet = one buffer (header + payload) = one send() call; default queue capacity 30 packets; capture starts after the client connects and stops if it disconnects.
+- Overflow policy (implemented, verified in the slow-receiver run): when the bounded queue is full, drop packets until the next keyframe, because dropping a P-frame corrupts the following frames until then. Each keyframe is preceded by SPS and PPS, so resuming at one is self-contained.
 
 ## Proposed (not yet confirmed or tested)
 
-- Queue overflow policy: when the bounded queue is full, drop packets until the next keyframe, because dropping a P-frame corrupts the following frames until then. Each keyframe is preceded by SPS and PPS in the stream (see Verified), so resuming at one should be self-contained.
 - A newly connected receiver is sent packets starting at the next keyframe.
 
 ## Open
 
-- Queue size (number of packets) is not chosen.
+- Queue capacity: default 30 packets (0.5 s at 60 fps), not tuned; tune with Wi-Fi measurements.
 - TCP head-of-line blocking and latency spikes: measure with real scrolling and animation.
 - Capture is damage-driven: no frame arrives on a static screen; testsrc2 will not expose this. Handle before Phase 3 ends.
+- Overflow policy refinement (not decided): a keyframe that arrives while the queue is still full is dropped too, which extends the gap by up to one GOP (slow-receiver run: 7 of 10 keyframes delivered). Alternative: flush the stale queue when a keyframe arrives. Decide with Wi-Fi measurements.
+- End-to-end latency under congestion is unmeasured: besides the 30-packet queue, the kernel socket send buffer holds data; its size and effect are not measured (SO_SNDBUF is a candidate to limit it).
