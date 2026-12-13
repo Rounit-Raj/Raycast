@@ -65,3 +65,7 @@ target_link_libraries(raycast-enc PRIVATE wlproto PkgConfig::FFMPEG)
 add_executable(raycast-enc2 src/enc2.cpp)
 target_compile_options(raycast-enc2 PRIVATE -Wall -Wextra)
 target_link_libraries(raycast-enc2 PRIVATE wlproto PkgConfig::FFMPEG)
+
+add_executable(raycast-stream src/stream.cpp)
+target_compile_options(raycast-stream PRIVATE -Wall -Wextra)
+target_link_libraries(raycast-stream PRIVATE wlproto PkgConfig::FFMPEG)

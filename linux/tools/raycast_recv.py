@@ -8,6 +8,7 @@ followed by payload_length bytes of H.264 Annex B.
 Usage:
   raycast_recv.py selftest
   raycast_recv.py serve [port] [out.h264]    (listens on 127.0.0.1, one connection)
+  raycast_recv.py connect [port] [out.h264]  (connects to 127.0.0.1; the sender listens)
 """
 import re
 import socket
@@ -96,6 +97,17 @@ def serve(port, out_path):
     print(f"listening on 127.0.0.1:{port}", flush=True)
     conn, addr = srv.accept()
     print(f"connection from {addr}", flush=True)
+    return receive(conn, out_path)
+
+
+def connect(port, out_path):
+    conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+    conn.settimeout(None)
+    print(f"connected to 127.0.0.1:{port}", flush=True)
+    return receive(conn, out_path)
+
+
+def receive(conn, out_path):
     out = open(out_path, "wb") if out_path else None
     t0 = time.monotonic()
     try:
@@ -192,5 +204,9 @@ if __name__ == "__main__":
         port = int(args[1]) if len(args) > 1 else 5600
         out = args[2] if len(args) > 2 else None
         sys.exit(serve(port, out))
+    if args[:1] == ["connect"]:
+        port = int(args[1]) if len(args) > 1 else 5600
+        out = args[2] if len(args) > 2 else None
+        sys.exit(connect(port, out))
     print(__doc__)
     sys.exit(2)

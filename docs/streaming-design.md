@@ -1,6 +1,6 @@
 # Streaming design (Phase 3, Step 33)
 
-Status: design only, nothing built yet.
+Status: sender (linux/src/stream.cpp) and reference receiver (linux/tools/raycast_recv.py) built; loopback test passed; overflow policy not yet tested.
 
 ## Verified (from raycast-enc2 runs, HEADLESS-1, testsrc2 1280x720@60, 600 frames)
 
@@ -10,6 +10,9 @@ Status: design only, nothing built yet.
 - NAL counts in the Annex B file: type 1 = 590, type 5 (IDR) = 10, type 6 (SEI) = 610, type 7 (SPS) = 10, type 8 (PPS) = 10.
 - NAL order: every one of the 10 IDR slices is preceded by the identical sequence SPS, PPS, SEI, SEI (7, 8, 6, 6, 5); the stream opens with it. The SEI count fits 590 x 1 + 10 x 2 = 610 (SEI contents not inspected).
 - File writes on the capture thread stalled capture (enc.cpp A/B test); moving encode to a worker thread removed that (enc2).
+- Loopback sender test (raycast-stream, 600 frames, queue 30, receiver in connect mode): 600 packets, 10 keyframes, no protocol error, first pts 0, last pts 9997758 us, pts never backwards. Payload bytes received 25718803 = bytes encoded; bytes sent 25726603 = encoded + 600 x 13. ffprobe of the received file: 600 packets, 1920x1080. 59.9 fps, 17.8 % of one core, latency ready -> packet median 5.15 ms (p95 5.94, max 7.51), send call mean 0.09 ms (max 0.19), max queue depth 1 of 30, 0 dropped.
+- Every keyframe AVPacket carries SPS/PPS before the IDR slice: the receiver rejects keyframe packets that do not start with SPS and rejected none.
+- Loopback only: says nothing about Wi-Fi, TCP congestion or head-of-line blocking.
 
 ## Decisions
 
@@ -34,6 +37,7 @@ Payload: payload_length bytes of H.264 Annex B data.
 - Payload consistency, checked by the receiver: it must start with an Annex B start code, the keyframe flag must match the presence of an IDR slice (NAL type 5), and a keyframe packet must start with SPS (NAL type 7).
 - No magic number, version, checksum or extra metadata for now. Add them only if stream resynchronization, protocol negotiation or corruption detection is needed (for example when moving to UDP).
 - pts: the encoder-side AVPacket pts stays the frame index (drain() uses it to index ready_time[]). The sender converts it to microseconds using ready_time. This is capture-arrival time, not display time.
+- Implemented in linux/src/stream.cpp: the PC listens (127.0.0.1:5600 for now) and the receiver connects; one packet = one buffer (header + payload) = one send() call; default queue capacity 30 packets; capture starts after the client connects and stops if it disconnects.
 
 ## Proposed (not yet confirmed or tested)
 
@@ -42,7 +46,6 @@ Payload: payload_length bytes of H.264 Annex B data.
 
 ## Open
 
-- Whether SPS/PPS are in the same AVPacket as the IDR slice (byte order is verified, packet boundaries are not). Check in the receiver test: the first NAL of every keyframe packet should be type 7.
 - Queue size (number of packets) is not chosen.
 - TCP head-of-line blocking and latency spikes: measure with real scrolling and animation.
 - Capture is damage-driven: no frame arrives on a static screen; testsrc2 will not expose this. Handle before Phase 3 ends.
