@@ -8,7 +8,8 @@ followed by payload_length bytes of H.264 Annex B.
 Usage:
   raycast_recv.py selftest
   raycast_recv.py serve [port] [out.h264]    (listens on 127.0.0.1, one connection)
-  raycast_recv.py connect [port] [out.h264]  (connects to 127.0.0.1; the sender listens)
+  raycast_recv.py connect [port] [out.h264] [delay_ms]  (connects to 127.0.0.1; the sender listens;
+                                                       delay_ms sleeps after each packet to simulate a slow link)
 """
 import re
 import socket
@@ -69,7 +70,7 @@ def check_payload(payload, flags):
         raise ProtocolError(f"keyframe packet starts with NAL type {types[0]}, not SPS (7)")
 
 
-def serve_connection(sock, out=None):
+def serve_connection(sock, out=None, delay_s=0.0):
     st = dict(packets=0, keyframes=0, bytes=0, first_pts=None, last_pts=None, pts_backwards=0)
     while True:
         pkt = read_packet(sock)
@@ -87,6 +88,8 @@ def serve_connection(sock, out=None):
         st["last_pts"] = pts
         if out:
             out.write(payload)
+        if delay_s:
+            time.sleep(delay_s)
 
 
 def serve(port, out_path):
@@ -100,18 +103,18 @@ def serve(port, out_path):
     return receive(conn, out_path)
 
 
-def connect(port, out_path):
+def connect(port, out_path, delay_s=0.0):
     conn = socket.create_connection(("127.0.0.1", port), timeout=10)
     conn.settimeout(None)
     print(f"connected to 127.0.0.1:{port}", flush=True)
-    return receive(conn, out_path)
+    return receive(conn, out_path, delay_s)
 
 
-def receive(conn, out_path):
+def receive(conn, out_path, delay_s=0.0):
     out = open(out_path, "wb") if out_path else None
     t0 = time.monotonic()
     try:
-        st = serve_connection(conn, out)
+        st = serve_connection(conn, out, delay_s)
     except ProtocolError as e:
         print(f"PROTOCOL ERROR: {e}")
         return 1
@@ -207,6 +210,7 @@ if __name__ == "__main__":
     if args[:1] == ["connect"]:
         port = int(args[1]) if len(args) > 1 else 5600
         out = args[2] if len(args) > 2 else None
-        sys.exit(connect(port, out))
+        delay_ms = float(args[3]) if len(args) > 3 else 0.0
+        sys.exit(connect(port, out, delay_ms / 1000.0))
     print(__doc__)
     sys.exit(2)
