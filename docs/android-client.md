@@ -1,4 +1,4 @@
-# Android client 
+# Android client
 
 Status: the app receives and validates the packet stream; it does not decode or display video yet.
 
