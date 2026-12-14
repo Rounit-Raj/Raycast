@@ -1,4 +1,4 @@
-# Android client (Phase 3, Steps 38a-38b)
+# Android client 
 
 Status: the app receives and validates the packet stream; it does not decode or display video yet.
 
