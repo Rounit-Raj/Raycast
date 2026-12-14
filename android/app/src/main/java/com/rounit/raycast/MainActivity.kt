@@ -9,6 +9,7 @@ import androidx.appcompat.app.AppCompatActivity
 
 class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
     private var client: PacketClient? = null
+    private var decoder: H264Decoder? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -19,7 +20,15 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         Log.i(TAG, "surfaceCreated")
-        client = PacketClient("127.0.0.1", 5600).also { it.start() }
+        val d = H264Decoder(holder.surface)
+        try {
+            d.start()
+        } catch (e: Exception) {
+            Log.e(TAG, "decoder start failed", e)
+            return
+        }
+        decoder = d
+        client = PacketClient("127.0.0.1", 5600, d).also { it.start() }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -30,5 +39,7 @@ class MainActivity : AppCompatActivity(), SurfaceHolder.Callback {
         Log.i(TAG, "surfaceDestroyed")
         client?.stop()
         client = null
+        decoder?.stop()
+        decoder = null
     }
 }

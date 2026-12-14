@@ -12,7 +12,17 @@ import kotlin.concurrent.thread
 
 const val TAG = "Raycast"
 
-class PacketClient(private val host: String, private val port: Int) {
+interface PacketSink {
+    // data is only valid during the call (the buffer is reused); len is the payload length.
+    fun onPacket(data: ByteArray, len: Int, ptsUs: Long, key: Boolean)
+    fun onEnd(reason: String)
+}
+
+class PacketClient(
+    private val host: String,
+    private val port: Int,
+    private val sink: PacketSink,
+) {
 
     companion object {
         private const val HEADER_SIZE = 13
@@ -118,6 +128,7 @@ class PacketClient(private val host: String, private val port: Int) {
                     val t = SystemClock.elapsedRealtime() - t0
                     Log.i(TAG, "pkt #$packets len=$plen pts_us=$pts key=$key first_nal=$nalType t=${t}ms")
                 }
+                sink.onPacket(payload, plen, pts, key)
             }
         } catch (e: IOException) {
             reason = if (stopping) "stopped" else "io error: ${e.javaClass.simpleName}: ${e.message}"
@@ -125,6 +136,7 @@ class PacketClient(private val host: String, private val port: Int) {
             try { sock.close() } catch (_: IOException) {}
             val t = SystemClock.elapsedRealtime() - t0
             Log.i(TAG, "done: packets=$packets keyframes=$keyframes payload_bytes=$bytes last_pts_us=$lastPts elapsed=${t}ms reason=$reason")
+            sink.onEnd(reason)
         }
     }
 }
