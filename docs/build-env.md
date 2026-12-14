@@ -61,6 +61,16 @@
 - Build: `cd android && ./gradlew assembleDebug` produces `app/build/outputs/apk/debug/app-debug.apk` (first build 32 s). `build/`, `.gradle/`, `local.properties` and `.idea/` are git-ignored.
 - Not yet verified: installing and running on the tablet, building offline.
 
+## Tablet install and launch (Step 37)
+
+- Install: `cd android && adb install -r app/build/outputs/apk/debug/app-debug.apk` (prints `Success`).
+- First attempt failed with `INSTALL_FAILED_USER_RESTRICTED`: the Xiaomi install restriction, not a build problem. Fixed in the tablet's Developer options; keep the tablet unlocked during install and accept any prompt.
+- USB tethering is not needed; adb only uses the USB data link.
+- Launcher activity read from the device: `adb shell cmd package resolve-activity --brief com.rounit.raycast` -> `com.rounit.raycast/.MainActivity`.
+- Launch: `adb shell am start -n com.rounit.raycast/.MainActivity`.
+- Verified: `pidof com.rounit.raycast` returns a PID and `dumpsys activity activities | grep -i topResumedActivity` names `.MainActivity`.
+- Screen shows the wizard template (grey background, centred "Hello World"); no app code written yet.
+
 ## Build
 ```bash
 cmake -S linux -B linux/build -G Ninja
