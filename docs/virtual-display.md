@@ -6,6 +6,7 @@ Verified on Hyprland 0.57.2 (Lua config).
 `linux/scripts/virtual-display.sh up|down|status` creates, configures, verifies and
 removes the virtual display. `up` is idempotent and checks the live values against the
 requested ones. Settings can be overridden with `RAYCAST_MODE`, `RAYCAST_POS`, `RAYCAST_SCALE`.
+Defaults: mode 1600x1068@60 (half the tablet panel, same 400:267 aspect ratio, so the client scales exactly 2.0x on both axes), position 4480x0, scale 1.
 
 ## Manual commands (what the script runs)
 Create:
@@ -17,7 +18,7 @@ by diffing `hyprctl monitors -j | jq -r '.[].name'` before and after.
 
 Configure (`hyprctl keyword monitor` fails here with `unknown request`; the config is Lua):
 ```bash
-hyprctl eval 'hl.monitor({ output = "<NAME>", mode = "1920x1080@60", position = "4480x0", scale = 1 })'
+hyprctl eval 'hl.monitor({ output = "<NAME>", mode = "1600x1068@60", position = "4480x0", scale = 1 })'
 ```
 A fresh headless output starts at scale 2, so scale must be set explicitly.
 

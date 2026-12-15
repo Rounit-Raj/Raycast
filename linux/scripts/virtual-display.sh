@@ -3,7 +3,9 @@
 # Usage: virtual-display.sh up | down | status
 set -euo pipefail
 
-MODE="${RAYCAST_MODE:-1920x1080@60}"
+# 1600x1068 = half of the tablet panel (3200x2136): same aspect ratio (400:267), so the
+# client scales exactly 2.0x on both axes and nothing is stretched or letterboxed.
+MODE="${RAYCAST_MODE:-1600x1068@60}"
 POS="${RAYCAST_POS:-4480x0}"
 SCALE="${RAYCAST_SCALE:-1}"
 

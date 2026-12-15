@@ -38,6 +38,6 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 
 ## Open
 
-- Surface is 3200x2136, stream is 1920x1080: how the picture is scaled (stretch vs letterbox) has not been looked at or decided.
+- Surface is 3200x2136 (the panel is natively 2136x3200 portrait; rotation and system bars are not handled in the app). A 1920x1080 stream on it showed no bars and no crop, so a SurfaceView stretches it (1.667x horizontal, 1.978x vertical; deduced from the geometry, the shape distortion itself was not measured). Decision: no scaling in the app; the virtual monitor defaults to 1600x1068@60 (same 400:267 ratio, exactly 2.0x on both axes). Verified: 600 packets queued, 600 rendered, 0 errors (see docs/streaming-design.md).
 - KEY_LOW_LATENCY effect is unverified (the codec reports lowLatencyFeature=false).
 - No reconnect handling; USB only, Wi-Fi unmeasured.
