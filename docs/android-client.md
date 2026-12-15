@@ -33,6 +33,7 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 - Scaling: a 1920x1080 stream on the 3200x2136 surface filled the screen with no bars and no crop, so the SurfaceView stretches it (1.667x horizontal, 1.978x vertical, deduced from the geometry; the shape distortion itself was not measured). Decision: no scaling in the app; the virtual monitor defaults to 1600x1068@60 (same 400:267 ratio, exactly 2.0x on both axes). See docs/streaming-design.md.
 - 1600x1068 test pattern (ffplay testsrc2 window, 600 frames): sender 59.9 fps, latency ready -> packet median 4.66 ms, tablet queued 600, rendered 600, errors 0. The two black bars seen came from ffplay letterboxing its 16:9 window inside the 400:267 monitor (cropdetect on the tablet screenshot), not from the app.
 - 1600x1068 terminal text test (kitty and the ffplay window on HEADLESS-1, 1800 frames, 30 s). Sender: 59.8 fps, 57691516 encoded bytes (15.33 Mbit/s), 57714916 incl. headers (= encoded + 1800 x 13), dropped 0, max queue depth 1 of 30, latency ready -> packet median 4.43 ms, p95 6.18 ms, max 30.92 ms, 16.3 % of one core. Tablet: 1800 packets, 30 keyframes (one per 60 packets), payload 57691516 bytes (equal to the sender's encoded bytes), rendered 1800, stalls 0, errors 0, pts_lookup_missing 0, queue-to-output median 11.5 ms, p95 19.5 ms, max 57.0 ms. Text was readable on the tablet and judged fine at this resolution (visual check only, nothing measured).
+- System bars: with enableEdgeToEdge() alone the status bar was drawn over the top of the picture (the surface is the full 3200x2136). MainActivity.hideSystemBars() hides the system bars (WindowInsetsControllerCompat, BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE). On the tablet the status bar is hidden and appears on a swipe from the top edge (visual check only; whether it hides again by itself was not reported).
 
 ## Known log noise (traced, not caused by our code as far as logs show)
 
@@ -41,7 +42,7 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 
 ## Open
 
-- Rotation and system bars are not handled in the app. The panel is natively 2136x3200 portrait and the app's 3200x2136 surface is the landscape rotation. Rotating to portrait would flip the aspect ratio, so the 1600x1068 stream would no longer match. System bars over the picture have not been looked at.
+- Rotation is not handled in the app. The panel is natively 2136x3200 portrait and the app's 3200x2136 surface is the landscape rotation. Rotating to portrait would flip the aspect ratio, so the 1600x1068 stream would no longer match.
 - Sharpness: the picture is a 2x upscale of 1600x1068, so text is as sharp as a 1600x1068 screen. Rendering at 3200x2136 with Hyprland scale 2 (SCALE in virtual-display.sh) is untried; encoder size limit, bitrate and latency at that size are not checked.
 - KEY_LOW_LATENCY effect is unverified (the codec reports lowLatencyFeature=false).
 - No reconnect handling; USB only, Wi-Fi unmeasured.
