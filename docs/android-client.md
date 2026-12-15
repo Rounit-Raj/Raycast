@@ -18,7 +18,7 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 - No separate codec-config (CSD) buffer is sent: the SPS/PPS arrive in-band at the start of every keyframe (all keyframes start with NAL 7), and the decoder configures itself from the stream.
 - Threads: input is queued from the network thread (via PacketSink); output is drained on its own thread, so a slow display does not block the socket reader.
 - Chosen decoder: c2.qti.avc.decoder, hardware (hw=true); lowLatencyFeature=false for that codec.
-- Output format: 1920x1080 crop inside 1920x1088 buffers (16-pixel macroblock alignment), color format 2130708361 (surface). The output format also contains a frame-rate field (30 in one run, 1 in another). The app does not set it, so do not rely on it.
+- Output format: for the 1920x1080 stream, 1920x1080 crop inside 1920x1088 buffers; for the 1600x1068 stream, 1600x1068 crop (crop-right=1599, crop-bottom=1067) inside 1600x1072 buffers. Both follow 16-pixel macroblock alignment of the height. Color format 2130708361 (surface). The output format also contains a frame-rate field (30 in one run, 1 in others). The app does not set it, so do not rely on it.
 
 ## Verified
 
@@ -30,6 +30,9 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 - With decoder, repeat run (threadtime log): 600 packets, 10 keyframes, 25791323 payload bytes, elapsed 10057 ms, queued 600, rendered 600, stalls 0, errors 0, pts_lookup_missing 0. Queue-to-output median 12.9 ms, p95 17.0 ms, max 41.5 ms.
 - The picture looked correct on the tablet (visual check only, nothing measured).
 - Sender in the first runs: about 59.5-59.8 fps, 18.9 % of one core, latency ready -> packet median about 5.1 ms.
+- Scaling: a 1920x1080 stream on the 3200x2136 surface filled the screen with no bars and no crop, so the SurfaceView stretches it (1.667x horizontal, 1.978x vertical, deduced from the geometry; the shape distortion itself was not measured). Decision: no scaling in the app; the virtual monitor defaults to 1600x1068@60 (same 400:267 ratio, exactly 2.0x on both axes). See docs/streaming-design.md.
+- 1600x1068 test pattern (ffplay testsrc2 window, 600 frames): sender 59.9 fps, latency ready -> packet median 4.66 ms, tablet queued 600, rendered 600, errors 0. The two black bars seen came from ffplay letterboxing its 16:9 window inside the 400:267 monitor (cropdetect on the tablet screenshot), not from the app.
+- 1600x1068 terminal text test (kitty and the ffplay window on HEADLESS-1, 1800 frames, 30 s). Sender: 59.8 fps, 57691516 encoded bytes (15.33 Mbit/s), 57714916 incl. headers (= encoded + 1800 x 13), dropped 0, max queue depth 1 of 30, latency ready -> packet median 4.43 ms, p95 6.18 ms, max 30.92 ms, 16.3 % of one core. Tablet: 1800 packets, 30 keyframes (one per 60 packets), payload 57691516 bytes (equal to the sender's encoded bytes), rendered 1800, stalls 0, errors 0, pts_lookup_missing 0, queue-to-output median 11.5 ms, p95 19.5 ms, max 57.0 ms. Text was readable on the tablet and judged fine at this resolution (visual check only, nothing measured).
 
 ## Known log noise (traced, not caused by our code as far as logs show)
 
@@ -38,6 +41,7 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 
 ## Open
 
-- Surface is 3200x2136 (the panel is natively 2136x3200 portrait; rotation and system bars are not handled in the app). A 1920x1080 stream on it showed no bars and no crop, so a SurfaceView stretches it (1.667x horizontal, 1.978x vertical; deduced from the geometry, the shape distortion itself was not measured). Decision: no scaling in the app; the virtual monitor defaults to 1600x1068@60 (same 400:267 ratio, exactly 2.0x on both axes). Verified: 600 packets queued, 600 rendered, 0 errors (see docs/streaming-design.md).
+- Rotation and system bars are not handled in the app. The panel is natively 2136x3200 portrait and the app's 3200x2136 surface is the landscape rotation. Rotating to portrait would flip the aspect ratio, so the 1600x1068 stream would no longer match. System bars over the picture have not been looked at.
+- Sharpness: the picture is a 2x upscale of 1600x1068, so text is as sharp as a 1600x1068 screen. Rendering at 3200x2136 with Hyprland scale 2 (SCALE in virtual-display.sh) is untried; encoder size limit, bitrate and latency at that size are not checked.
 - KEY_LOW_LATENCY effect is unverified (the codec reports lowLatencyFeature=false).
 - No reconnect handling; USB only, Wi-Fi unmeasured.
