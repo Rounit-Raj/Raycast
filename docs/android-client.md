@@ -34,6 +34,8 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 - 1600x1068 test pattern (ffplay testsrc2 window, 600 frames): sender 59.9 fps, latency ready -> packet median 4.66 ms, tablet queued 600, rendered 600, errors 0. The two black bars seen came from ffplay letterboxing its 16:9 window inside the 400:267 monitor (cropdetect on the tablet screenshot), not from the app.
 - 1600x1068 terminal text test (kitty and the ffplay window on HEADLESS-1, 1800 frames, 30 s). Sender: 59.8 fps, 57691516 encoded bytes (15.33 Mbit/s), 57714916 incl. headers (= encoded + 1800 x 13), dropped 0, max queue depth 1 of 30, latency ready -> packet median 4.43 ms, p95 6.18 ms, max 30.92 ms, 16.3 % of one core. Tablet: 1800 packets, 30 keyframes (one per 60 packets), payload 57691516 bytes (equal to the sender's encoded bytes), rendered 1800, stalls 0, errors 0, pts_lookup_missing 0, queue-to-output median 11.5 ms, p95 19.5 ms, max 57.0 ms. Text was readable on the tablet and judged fine at this resolution (visual check only, nothing measured).
 - System bars: with enableEdgeToEdge() alone the status bar was drawn over the top of the picture (the surface is the full 3200x2136). MainActivity.hideSystemBars() hides the system bars (WindowInsetsControllerCompat, BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE). On the tablet the status bar is hidden and appears on a swipe from the top edge (visual check only; whether it hides again by itself was not reported).
+- Orientation lock is ignored on the tablet: device API 36, app targetSdk 37. With android:screenOrientation="sensorLandscape" (new APK confirmed by lastUpdateTime before the test) rotating to portrait still gave surfaceChanged 2136x3200. Per the Android docs the opt-out is removed at targetSdk 37, so the app must handle any window size. The lock was reverted, not committed.
+- Rotation is handled by letterboxing: AspectRatioSurfaceView fits the largest 1600:1068 rectangle in the window on a black background (landscape 3200x2136, portrait 2136x1425). The ratio is hardcoded and must follow the virtual-display.sh mode. Live 600-frame stream in portrait: bars above and below, picture centered, text undistorted, decoder queued 600 rendered 600 errors 0 stalls 0.
 
 ## Known log noise (traced, not caused by our code as far as logs show)
 
@@ -42,7 +44,7 @@ Status: the app receives and validates the packet stream, decodes it with MediaC
 
 ## Open
 
-- Rotation is not handled in the app. The panel is natively 2136x3200 portrait and the app's 3200x2136 surface is the landscape rotation. Rotating to portrait would flip the aspect ratio, so the 1600x1068 stream would no longer match.
 - Sharpness: the picture is a 2x upscale of 1600x1068, so text is as sharp as a 1600x1068 screen. Rendering at 3200x2136 with Hyprland scale 2 (SCALE in virtual-display.sh) is untried; encoder size limit, bitrate and latency at that size are not checked.
 - KEY_LOW_LATENCY effect is unverified (the codec reports lowLatencyFeature=false).
-- No reconnect handling; USB only, Wi-Fi unmeasured.
+- No reconnect handling: a surface change (rotation) recreates the surface and starts a new PacketClient that does not retry; with no sender it got eof after 6 ms with 0 packets. Rotation during a running stream is untested. USB only, Wi-Fi unmeasured.
+- A surfaceChanged 1155x2062 was logged once (14:39:25) and went back to 3200x2136 5 s later. It is not a rotation (rotation gives 2136x3200); the trigger is not identified (a window resize is a guess, untested).
